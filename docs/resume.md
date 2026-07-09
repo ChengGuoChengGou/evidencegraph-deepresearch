@@ -1,52 +1,61 @@
-# 简历项目写法
+# EvidenceGraph DeepResearch 项目说明
 
 ## 项目名称
 
-EvidenceGraph DeepResearch：基于 LangGraph 的多阶段深度研究 Agent
+EvidenceGraph DeepResearch：多源证据链深度研究系统
 
-## 简历描述
+## 项目简介
 
-基于 `langchain-ai/open_deep_research` 改造实现中文 Deep Research Agent，复用其 LangGraph 研究流程和 Prompt/State 设计，构建“研究计划 - 检索 - 上下文压缩 - 证据卡片 - Claim Graph - 报告生成 - Eval 测评 - Trace 可视化”的完整链路。系统支持 Demo / DuckDuckGo Retriever，能够为长任务研究生成可追溯报告，并通过 Web Dashboard 查看来源、证据链、Claim 支撑关系、执行轨迹和测评指标。
+EvidenceGraph DeepResearch 用于处理复杂问题研究任务。用户输入研究问题后，系统会自动完成研究计划生成、资料检索、来源筛选、证据抽取、报告生成、结果测评和执行轨迹记录。
 
-## 技术栈
+系统的核心特点是把研究过程结构化。它不仅输出最终报告，还会保存来源、证据卡片、证据链图、测评结果和 Trace 时间线，使研究结论可以被追溯和复盘。
+
+## 功能组成
+
+- **研究计划生成**：根据用户问题生成研究方向、子问题和检索 query。
+- **多源资料检索**：围绕多个 query 获取候选资料，并对结果进行合并去重。
+- **来源质量筛选**：对资料来源进行质量评分，优先保留高可信来源，降低低质量页面影响。
+- **证据卡片抽取**：从资料中抽取结构化证据，记录结论、引用片段、来源地址和置信度。
+- **Claim Graph 构建**：将研究结论与证据连接起来，形成可追踪的证据链关系。
+- **报告生成**：生成标准研究报告和章节化长报告。
+- **自动测评**：从引用准确率、证据覆盖率、来源质量、弱结论和缺失点等维度评估结果。
+- **Trace 时间线**：记录每个阶段的执行事件和耗时。
+- **Dashboard 展示**：支持历史任务回放，并展示报告、来源、证据卡片、证据链图、测评和时间线。
+- **Benchmark Runner**：支持批量运行研究问题并汇总测评指标。
+
+## 技术组成
 
 - Python 3.12
 - FastAPI
-- LangGraph
 - Pydantic
-- DuckDuckGo Search / ddgs
+- LangGraph
+- OpenAI-compatible Chat Completions
+- Exa 检索服务
 - Pytest
-- HTML/CSS/JavaScript
+- HTML / CSS / JavaScript
 
-## 可以写进简历的工作点
+## 产物沉淀
 
-- 基于 Open Deep Research 的 LangGraph 流程进行轻量化改造，抽象出 `clarify -> brief -> retrieve -> compress -> report -> evaluate` 多阶段研究链路。
-- 设计 Evidence Card 和 Claim Graph 数据结构，将非结构化来源转成“证据 - 结论 - 支撑关系”的可追溯图谱。
-- 实现 Trace 事件记录机制，按阶段记录研究任务执行过程，便于长任务观测、调试和复盘。
-- 增加 Eval 测评模块，统计 Claim 支撑率、引用覆盖率、证据数量和来源多样性。
-- 实现中文 Web Dashboard，支持创建研究任务、查看报告、来源、证据卡片、Claim Graph、Trace 和 Eval。
-- 编写 API / Pipeline / Workflow 自动化测试，保证核心链路可重复运行。
+每次运行会生成：
 
-## 面试展开
+```text
+run_state
+trace
+sources
+compressed_context
+evidence_cards
+claim_graph
+eval
+report
+storm_report
+```
 
-### 为什么做这个项目
+## 项目效果
 
-普通 RAG 更像“问答”，但 Deep Research 更像“长任务研究”。我希望项目能体现 Agent 的规划、检索、证据组织、结果生成和测评闭环，所以选择 Open Deep Research 作为底座，再补上证据链和观测能力。
-
-### 和原开源项目的关系
-
-原项目提供了成熟的 Open Deep Research 思路和 LangGraph 流程。我保留了它的核心源码在 `vendor_src/open_deep_research`，本地代码主要做轻量适配：统一数据模型、简化运行依赖、增加中文 Dashboard、Evidence Card、Claim Graph、Trace 和 Eval。
-
-### 技术难点
-
-- 如何把长研究任务拆成可观测的阶段。
-- 如何让每条结论能回溯到来源。
-- 如何用简单指标评估报告是否有证据支撑。
-- 如何在复用开源代码的同时，让项目结构保持轻量、可运行、好讲。
-
-### 可以进一步扩展
-
-- 接入真实 LLM 生成研究 brief 和最终报告。
-- 接入 Firecrawl、Tavily、SearXNG 等 Retriever。
-- 把 Claim Graph 做成可交互图谱。
-- 增加更严格的事实一致性和引用质量测评。
+- 支持真实研究任务执行。
+- 支持后台长任务运行和历史任务查看。
+- 支持多 query 检索、来源质量门控和 Top-K 来源筛选。
+- 支持证据卡片和 Claim Graph 证据链生成。
+- 支持标准报告和章节化长报告生成。
+- 支持 Eval 测评和 Trace 时间线展示。
+- 当前包含 17 条自动化测试。

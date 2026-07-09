@@ -1,90 +1,109 @@
 # EvidenceGraph DeepResearch
 
-一个轻量级 Deep Research Agent 项目，基于 `langchain-ai/open_deep_research` 的 LangGraph 研究流程做二次改造，并接入 `Panniantong/Agent-Reach` 风格的多源互联网能力层。项目面向中文研究任务执行 Agent-Reach / Exa 真实搜索、网页正文抽取、LLM 证据综合，并输出报告、证据卡片、Claim Graph、Trace 和 Eval 测评结果。
+EvidenceGraph DeepResearch 是一个面向复杂问题研究的多源深度研究系统。用户输入研究问题后，系统会自动完成问题拆解、资料检索、来源筛选、证据抽取、结论组织、报告生成和质量测评，并通过 Web Dashboard 展示完整研究过程和结果。
 
-## 项目定位
+系统的核心目标不是只生成一段回答，而是让研究过程可追踪、结论可回溯、来源可评估、结果可复盘。
 
-这个项目不是把多个开源仓库完整堆在一起，而是选择 `langchain-ai/open_deep_research` 作为主底座，保留它的研究 Agent 流程语义：
-
-```text
-clarify_question -> write_research_brief -> retrieve_sources -> compress_context
--> build_evidence_cards -> build_claim_graph -> final_report_generation -> evaluate
-```
-
-在此基础上新增更适合简历展示的工程模块：
-
-- `Retriever`：默认使用 Agent-Reach / Exa 真实检索，保留 Demo 测试来源。
-- `Web Extractor`：抓取网页正文，过滤脚本、导航和页面噪声。
-- `LLM Synthesizer`：使用 OpenAI-compatible Chat Completions 生成研究计划、证据卡片和带引用报告。
-- `Evidence Cards`：把真实来源整理成可追溯证据卡片。
-- `Claim Graph`：用 claim/evidence/supports 表达结论与证据关系。
-- `STORM-style Report`：参考 STORM 的 knowledge curation 思路，先组织章节大纲，再按章节生成带引用长报告。
-- `Eval`：参考 Tongyi DeepResearch / Deep Research Bench / GPT Researcher / STORM / Agent-Reach，输出基础指标、引用评测、LLM-as-Judge、研究轨迹、搜索污染风险和 benchmark reference。
-- `Trace`：记录每个研究阶段的执行事件。
-- `Web Dashboard`：中文界面，一键创建研究任务并查看报告和中间产物。
-
-## 代码来源
-
-复用源码放在：
+## 核心流程
 
 ```text
-vendor_src/open_deep_research/
+研究问题输入
+-> 研究计划生成
+-> 多 query 资料检索
+-> 来源去重与质量筛选
+-> 网页内容压缩
+-> 证据卡片抽取
+-> 证据链图构建
+-> 研究报告生成
+-> 自动测评
+-> 执行轨迹记录
 ```
 
-当前复制并保留的上游文件包括：
+## 功能模块
 
-- `deep_researcher.py`
-- `state.py`
-- `prompts.py`
-- `configuration.py`
-- `utils.py`
-- `langgraph.json`
-- `LICENSE`
-
-同时保留 Agent-Reach 的关键源码在：
-
-```text
-vendor_src/agent_reach/
-```
-
-当前使用它的设计和源码作为 Retriever 层参考，重点复用 `channels/web.py`、`channels/exa_search.py`、`channels/base.py` 的通道抽象和 Exa/Jina Reader 路线。
-
-本地代码在 `src/evidencegraph_dr/` 中做轻量适配，把上游 Open Deep Research 的长流程压缩成一个更容易运行、测试和讲清楚的中文 Deep Research 项目。
+- **研究任务编排**：将一次复杂研究任务拆分为规划、检索、压缩、证据抽取、报告生成和测评等阶段。
+- **多源检索**：根据研究问题生成多个检索 query，获取候选资料，并对结果进行合并与去重。
+- **来源质量门控**：对资料来源进行质量评分，优先保留官方报告、权威媒体、学术或数据类来源，降低营销页、转载页和低质量内容的影响。
+- **证据卡片**：从资料中抽取结构化证据，记录结论、引用片段、来源地址和置信度。
+- **证据链图**：将研究结论和支撑证据连接起来，形成可追踪的 Claim-Evidence 关系。
+- **报告生成**：生成标准研究报告和章节化长报告，包含核心结论、证据表、风险分歧、行动建议和资料来源。
+- **自动测评**：从引用准确性、证据覆盖率、来源质量、结论完整度、缺失点和弱结论等维度评估报告质量。
+- **Trace 时间线**：记录任务每个阶段的执行事件、耗时、输入输出和中间产物。
+- **Web Dashboard**：支持创建研究任务、查看历史任务，并展示报告、来源、证据卡片、证据链图、测评结果和执行时间线。
+- **Benchmark Runner**：支持使用 JSONL 数据集批量运行研究任务，汇总完成率、平均来源质量和平均测评分。
 
 ## 项目结构
 
 ```text
 src/evidencegraph_dr/
-  api.py          FastAPI 接口和中文 Dashboard
-  main.py         Uvicorn 启动入口
-  models.py       Run、TraceEvent、EvidenceCard 数据模型
-  pipeline.py     Deep Research 主执行链路
-  retriever.py    Demo / DuckDuckGo 检索器
-  storage.py      运行状态、JSON artifact、Trace 读写
-  workflow.py     LangGraph 工作流定义和上游复用说明
-  eval.py         Benchmark/Judge/Citation/Trajectory/Leakage 测评模块
-
-artifacts per run/
-  report.md        标准 Deep Research 报告
-  storm_report.md  STORM-style 章节大纲报告
-  eval.json        Benchmark/Judge/Citation/Trajectory/Leakage 测评结果
+  api.py                 FastAPI 接口和 Web Dashboard
+  main.py                Uvicorn 启动入口
+  models.py              Run、TraceEvent、EvidenceCard 数据模型
+  pipeline.py            深度研究主执行链路
+  retriever.py           检索入口
+  agent_reach_retriever.py
+                          真实检索适配
+  source_quality.py      来源质量评分、去重和 Top-K 筛选
+  trace_timeline.py      Trace 时间线聚合
+  benchmark.py           批量测评 runner
+  storage.py             运行状态、JSON artifact、Trace 读写
+  eval.py                自动测评模块
+  workflow.py            研究工作流描述
 
 tests/
   test_api.py
   test_agent_reach_retriever.py
   test_pipeline.py
+  test_source_selection.py
+  test_trace_timeline.py
+  test_benchmark.py
   test_workflow.py
 
 eval_data/
   mini_deepresearch_zh.jsonl
-
-vendor_src/
-  open_deep_research/
 ```
 
-## 启动
+## 运行产物
 
-真实模式需要配置 OpenAI-compatible 环境变量：
+每次研究任务都会沉淀一组可复盘产物：
+
+```text
+run_state.json
+trace.jsonl
+workflow.json
+research_brief.json
+sources.json
+compressed_context.json
+evidence_cards.json
+claim_graph.json
+eval.json
+report.md
+storm_report.md
+```
+
+## Dashboard
+
+Dashboard 支持：
+
+- 创建研究任务
+- 后台执行长任务
+- 查看历史任务
+- 查看标准研究报告
+- 查看章节化长报告
+- 查看来源列表
+- 查看证据卡片
+- 查看 Claim Graph
+- 查看 Eval 测评结果
+- 查看 Trace 原始记录
+- 查看阶段耗时时间线
+
+启动后访问：
+
+```text
+http://127.0.0.1:8892/dashboard
+```
+
+## 运行方式
 
 需要设置这些环境变量：
 
@@ -92,41 +111,49 @@ vendor_src/
 - `OPENAI_BASE_URL`
 - `OPENAI_MODEL`
 
-并配置 Agent-Reach 推荐的 Exa MCP：
+配置真实检索服务：
 
 ```powershell
 mcporter config add exa https://mcp.exa.ai/mcp
 mcporter list exa --schema
 ```
 
+启动服务：
+
 ```powershell
 cd D:\application\evidencegraph-open-deep-research
 uv run uvicorn evidencegraph_dr.main:app --app-dir src --host 127.0.0.1 --port 8892
 ```
 
-打开：
-
-```text
-http://127.0.0.1:8892/dashboard
-```
-
 ## 测试
 
 ```powershell
-cd D:\application\evidencegraph-open-deep-research
 uv run pytest -q
 ```
 
-## 面试讲法
+当前测试覆盖 API、Pipeline、Retriever 解析、来源筛选、Trace 时间线、Benchmark 和工作流描述等核心模块。
 
-一句话：
+## 当前效果
 
-> 我基于 LangChain 官方的 Open Deep Research 做了一个轻量级中文 Deep Research Agent，把原项目的 LangGraph 研究流程抽出来，并参考 Agent-Reach 接入 Exa/Jina Reader 互联网能力层，完成真实搜索、网页正文抽取、LLM 证据综合、Claim Graph、Eval 测评和 Trace 可视化 Dashboard。
+真实运行样例中，系统可以完成：
 
-重点讲三件事：
+- 生成研究计划
+- 完成多源检索和来源筛选
+- 抽取 7 张证据卡片
+- 构建 Claim Graph
+- 生成约 9.8k 字符标准研究报告
+- 生成约 18.5k 字符章节化长报告
+- 记录 9 个 Trace 阶段
+- 输出 Eval 测评结果
 
-- 不是普通 RAG：它有研究计划、真实检索、网页抽取、上下文压缩、证据综合、报告生成、证据图和测评闭环。
-- 不是纯调包：保留上游源码作为 `vendor_src`，本地做统一的数据模型、执行链路和可视化产物。
-- 适合长任务：每次运行都会沉淀 run state、trace、sources、evidence cards、claim graph、eval 和 report。
-- Eval 不只是 Claim 支撑率：它参考 Tongyi DeepResearch 的 benchmark evaluation / Pass@K 思路，增加 LLM-as-Judge、Citation Accuracy Proxy、Trajectory Eval 和 Search Leakage Risk。
-- 报告不只有一种：除标准 Deep Research 报告外，还生成 STORM-style Outline Report，用于展示章节大纲、章节正文和参考资料。
+样例指标：
+
+```text
+LLM 调用次数：5
+证据卡片数量：7
+Trace 阶段数：9
+引用准确率 proxy：1.0
+平均来源质量：0.905
+时间线总耗时：约 191s
+自动化测试：17 条
+```
