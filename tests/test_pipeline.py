@@ -1,0 +1,252 @@
+import json
+from pathlib import Path
+
+from evidencegraph_dr.pipeline import EvidenceGraphPipeline
+
+
+class FakeResearchLLM:
+    def __init__(self):
+        self.calls: list[str] = []
+
+    def complete(self, messages, *, temperature=0.2):
+        prompt = messages[-1]["content"]
+        self.calls.append(prompt)
+        if "生成研究计划" in prompt:
+            return json.dumps(
+                {
+                    "question": "研究当前计算机就业情况",
+                    "sub_questions": ["岗位变化是什么", "普通本科如何应对"],
+                    "search_queries": ["计算机就业 2026", "软件工程 校招 要求"],
+                    "method": "多来源检索后生成带引用报告",
+                },
+                ensure_ascii=False,
+            )
+        if "抽取 4-8 张证据卡片" in prompt:
+            return json.dumps(
+                {
+                    "cards": [
+                        {
+                            "evidence_id": "ev-demo-001",
+                            "source_url": "https://example.local/open-deep-research/1",
+                            "title": "校招岗位更看重可验证项目",
+                            "claim": "校招岗位更看重可验证项目，而不是只有课程作业。",
+                            "quote": "企业更关注完整项目、工程能力、调试能力和真实产出。",
+                            "confidence": 0.82,
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        if "评估研究报告质量" in prompt:
+            return json.dumps(
+                {
+                    "overall_score": 0.82,
+                    "rubric": {
+                        "coverage": 0.8,
+                        "factuality": 0.78,
+                        "citation_validity": 0.75,
+                        "depth": 0.8,
+                        "actionability": 0.9,
+                    },
+                    "missing_points": ["缺少官方就业报告交叉验证"],
+                    "weak_claims": ["AI 缺口数字需要更权威来源"],
+                },
+                ensure_ascii=False,
+            )
+        if "STORM-style Markdown 报告" in prompt:
+            return "\n".join(
+                [
+                    "# 研究当前计算机就业情况 STORM-style 结构化报告",
+                    "",
+                    "## 章节大纲",
+                    "1. 岗位变化是什么",
+                    "2. 普通本科如何应对",
+                    "3. 证据与风险",
+                    "",
+                    "## 正文",
+                    "### 1. 岗位变化是什么",
+                    "校招岗位更看重可验证项目 [src-demo-001]。",
+                    "",
+                    "### 2. 普通本科如何应对",
+                    "普通本科学生应积累可演示项目和实习经历 [src-demo-001]。",
+                    "",
+                    "### 3. 证据与风险",
+                    "不要只用宏观就业难下结论 [src-demo-001]。",
+                    "",
+                    "## 参考资料",
+                    "- [src-demo-001] 示例来源：https://example.local/open-deep-research/1",
+                ]
+            )
+        return "\n".join(
+            [
+                "# 研究当前计算机就业情况 研究报告",
+                "",
+                "## 核心结论",
+                "校招岗位更看重可验证项目 [src-demo-001]。",
+                "",
+                "## 证据表",
+                "| 来源 | 证据 |",
+                "|---|---|",
+                "| src-demo-001 | 企业更关注完整项目 |",
+                "",
+                "## 分歧与风险",
+                "不要只用宏观就业难下结论。",
+                "",
+                "## 行动建议",
+                "普通本科学生应该做能运行、能观测、能解释的项目。",
+                "",
+                "## 证据链与测评",
+                "Claim 已由证据卡片支撑。",
+            ]
+        )
+
+
+class StringConfidenceLLM(FakeResearchLLM):
+    def complete(self, messages, *, temperature=0.2):
+        prompt = messages[-1]["content"]
+        self.calls.append(prompt)
+        if "抽取 4-8 张证据卡片" in prompt:
+            return json.dumps(
+                {
+                    "cards": [
+                        {
+                            "evidence_id": "ev-demo-001",
+                            "source_url": "https://example.local/open-deep-research/1",
+                            "title": "字符串置信度",
+                            "claim": "LLM 可能把 confidence 写成 high。",
+                            "quote": "confidence 字段需要归一化。",
+                            "confidence": "high",
+                        }
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        return super().complete(messages, temperature=temperature)
+
+
+def test_pipeline_generates_evidencegraph_artifacts(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    run = EvidenceGraphPipeline(runs_dir=tmp_path).run(
+        query="研究当前计算机就业情况",
+        retriever="demo",
+        max_sources=2,
+    )
+
+    assert run.status == "completed"
+    assert run.engine == "evidencegraph_deepresearch"
+
+    for name in [
+        "workflow",
+        "sources",
+        "research_brief",
+        "evidence_cards",
+        "claim_graph",
+        "eval",
+        "trace",
+        "report",
+        "storm_report",
+        "reuse_map",
+    ]:
+        assert Path(run.output_paths[name]).exists()
+
+    evidence = json.loads(Path(run.output_paths["evidence_cards"]).read_text(encoding="utf-8"))
+    claim_graph = json.loads(Path(run.output_paths["claim_graph"]).read_text(encoding="utf-8"))
+    eval_result = json.loads(Path(run.output_paths["eval"]).read_text(encoding="utf-8"))
+
+    assert evidence[0]["source_url"]
+    assert claim_graph["nodes"][0]["type"] == "claim"
+    assert eval_result["basic_metrics"]["claim_support_ratio"] == 1.0
+    assert "source_quality" in eval_result
+
+
+def test_pipeline_records_open_deep_research_source_reuse(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    run = EvidenceGraphPipeline(runs_dir=tmp_path).run("源码复用体现", retriever="demo")
+    reuse = json.loads(Path(run.output_paths["reuse_map"]).read_text(encoding="utf-8"))
+
+    assert reuse["base_project"] == "langchain-ai/open_deep_research"
+    assert reuse["user_facing_engine"] == "evidencegraph_deepresearch"
+    assert any("deep_researcher.py" in item["path"] for item in reuse["copied_sources"])
+
+
+def test_report_uses_llm_to_generate_actionable_research(tmp_path):
+    llm = FakeResearchLLM()
+    run = EvidenceGraphPipeline(runs_dir=tmp_path, llm=llm, require_llm=True).run(
+        query="研究当前计算机就业情况",
+        retriever="demo",
+        max_sources=4,
+    )
+    report = Path(run.output_paths["report"]).read_text(encoding="utf-8")
+
+    assert len(llm.calls) == 5
+    assert "## 核心结论" in report
+    assert "## 证据表" in report
+    assert "## 分歧与风险" in report
+    assert "## 行动建议" in report
+    assert "校招岗位更看重可验证项目" in report
+    assert "不要只用宏观就业难下结论" in report
+
+
+def test_pipeline_generates_storm_style_outline_report(tmp_path):
+    llm = FakeResearchLLM()
+    run = EvidenceGraphPipeline(runs_dir=tmp_path, llm=llm, require_llm=True).run(
+        query="研究当前计算机就业情况",
+        retriever="demo",
+        max_sources=3,
+    )
+    storm_report = Path(run.output_paths["storm_report"]).read_text(encoding="utf-8")
+
+    assert "## 章节大纲" in storm_report
+    assert "## 正文" in storm_report
+    assert "### 1." in storm_report
+    assert "## 参考资料" in storm_report
+    assert "[src-demo-001]" in storm_report
+    assert "STORM-style" in storm_report
+
+
+def test_eval_records_benchmark_judge_citation_trajectory_and_leakage(tmp_path, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_MODEL", raising=False)
+    run = EvidenceGraphPipeline(runs_dir=tmp_path).run(
+        query="研究当前计算机就业情况",
+        retriever="demo",
+        max_sources=4,
+    )
+    eval_result = json.loads(Path(run.output_paths["eval"]).read_text(encoding="utf-8"))
+
+    assert eval_result["benchmark_reference"]["inspired_by"] == [
+        "Alibaba-NLP/DeepResearch",
+        "Deep Research Bench",
+        "BrowseComp",
+        "GAIA",
+        "FRAMES",
+        "GPT Researcher",
+        "STORM",
+        "Agent-Reach",
+    ]
+    assert eval_result["citation_eval"]["citation_coverage"] == 1.0
+    assert eval_result["citation_eval"]["citation_accuracy_proxy"] > 0
+    assert eval_result["judge_eval"]["rubric"]["coverage"] >= 0
+    assert "missing_points" in eval_result["judge_eval"]
+    assert eval_result["trajectory_eval"]["retriever"] == "demo"
+    assert eval_result["trajectory_eval"]["tool_calls"] >= 1
+    assert eval_result["trajectory_eval"]["llm_calls"] == 0
+    assert eval_result["leakage_risk"]["risk_level"] in {"low", "medium", "high"}
+    assert eval_result["source_quality"]["avg_source_quality"] > 0
+    assert eval_result["source_quality"]["sources"][0]["tier"] in {"low", "medium", "high"}
+
+
+def test_evidence_card_normalizes_string_confidence_from_llm(tmp_path):
+    run = EvidenceGraphPipeline(runs_dir=tmp_path, llm=StringConfidenceLLM(), require_llm=True).run(
+        query="研究当前计算机就业情况",
+        retriever="demo",
+        max_sources=2,
+    )
+    evidence = json.loads(Path(run.output_paths["evidence_cards"]).read_text(encoding="utf-8"))
+
+    assert evidence[0]["confidence"] == 0.9

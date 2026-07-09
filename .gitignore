@@ -1,0 +1,15 @@
+.venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+runs/
+runs-*/
+server-*.log
+
+.env
+.env.*
+!.env.example
+
+*.tmp
+*.bak

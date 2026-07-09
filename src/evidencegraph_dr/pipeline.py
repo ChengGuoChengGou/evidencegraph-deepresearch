@@ -1,0 +1,542 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from evidencegraph_dr.eval import basic_metrics, build_eval_result
+from evidencegraph_dr.llm import OpenAICompatibleLLM, ResearchLLM, parse_json_object
+from evidencegraph_dr.models import EvidenceCard, ResearchRun, TraceEvent, create_run
+from evidencegraph_dr.retriever import retrieve_sources
+from evidencegraph_dr.source_quality import score_sources, select_sources
+from evidencegraph_dr.storage import RunStore, TraceWriter, write_json
+from evidencegraph_dr.workflow import build_workflow, describe_workflow
+
+
+class EvidenceGraphPipeline:
+    """Open Deep Research style pipeline backed by real search and LLM synthesis."""
+
+    def __init__(
+        self,
+        runs_dir: Path,
+        project_root: Path | None = None,
+        llm: ResearchLLM | None = None,
+        require_llm: bool = False,
+        disable_llm: bool = False,
+    ):
+        self.runs_dir = runs_dir
+        self.project_root = project_root or Path(__file__).resolve().parents[2]
+        self.store = RunStore(runs_dir)
+        self.llm = llm or OpenAICompatibleLLM()
+        self.require_llm = require_llm
+        self.disable_llm = disable_llm
+        self.llm_calls = 0
+
+    def run(self, query: str, retriever: str = "agent_reach", max_sources: int = 5) -> ResearchRun:
+        run = create_run(runs_dir=self.runs_dir, query=query, retriever=retriever, max_sources=max_sources)
+        self.store.save(run)
+        return self.run_existing(run)
+
+    def create_run_record(self, query: str, retriever: str = "agent_reach", max_sources: int = 5) -> ResearchRun:
+        run = create_run(runs_dir=self.runs_dir, query=query, retriever=retriever, max_sources=max_sources)
+        return self.store.save(run)
+
+    def run_existing(self, run: ResearchRun) -> ResearchRun:
+        trace = TraceWriter(run.output_paths["trace"])
+        self._event(trace, run, "run", "run_started", "研究任务已创建。", {"query": run.query, "retriever": run.retriever})
+        run = self.store.update_status(run, "running")
+        query = run.query
+        retriever = run.retriever
+        max_sources = run.max_sources
+
+        try:
+            workflow = describe_workflow(build_workflow(), self.project_root)
+            self._event(trace, run, "workflow", "langgraph_compiled", "已编译 Open Deep Research 风格 LangGraph 状态流。")
+
+            self._event(trace, run, "llm", "research_brief_started", "正在调用 LLM 生成研究计划。")
+            research_brief = self._research_brief(query)
+            self._event(trace, run, "plan", "research_brief_written", "已生成研究计划。", {"search_queries": research_brief.get("search_queries", [])})
+
+            candidate_sources = self._retrieve_candidates(query, research_brief, retriever, max_sources)
+            self._event(
+                trace,
+                run,
+                "retrieve",
+                "sources_retrieved",
+                f"已基于多个 query 检索到 {len(candidate_sources)} 条候选来源。",
+                {"candidate_count": len(candidate_sources), "urls": [source["url"] for source in candidate_sources]},
+            )
+            sources, source_quality = select_sources(candidate_sources, max_sources=max_sources)
+            self._event(
+                trace,
+                run,
+                "retrieve",
+                "source_quality_scored",
+                f"已完成来源质量门控，选择 {len(sources)} 条，去重 {source_quality['deduplicated_count']} 条，低质量剔除 {len(source_quality['discarded_sources'])} 条。",
+                {
+                    "avg_source_quality": source_quality["avg_source_quality"],
+                    "selected_count": len(sources),
+                    "deduplicated_count": source_quality["deduplicated_count"],
+                    "discarded_count": len(source_quality["discarded_sources"]),
+                },
+            )
+
+            compressed_context = self._compress_context(sources)
+            self._event(trace, run, "compress", "context_compressed", "已压缩网页正文和搜索摘要。")
+
+            self._event(trace, run, "llm", "evidence_cards_started", "正在调用 LLM 抽取证据卡片。")
+            evidence = self._evidence_cards(query, sources)
+            self._event(trace, run, "evidence", "evidence_cards_written", f"已抽取 {len(evidence)} 张证据卡片。", {"evidence_count": len(evidence)})
+            claim_graph = self._claim_graph(query, evidence)
+            self._event(trace, run, "evidence", "claim_graph_built", "已构建 Claim Graph。", {"node_count": len(claim_graph["nodes"]), "edge_count": len(claim_graph["edges"])})
+            preliminary_eval = basic_metrics(evidence, claim_graph, sources)
+            reuse_map = self._reuse_map(workflow)
+            self._event(trace, run, "llm", "report_started", "正在调用 LLM 生成标准 Deep Research 报告。")
+            report = self._report(query, research_brief, sources, evidence, claim_graph, preliminary_eval)
+            self._event(trace, run, "report", "final_report_written", "已生成带引用的最终研究报告。")
+            self._event(trace, run, "llm", "judge_started", "正在调用 LLM-as-Judge 评估报告。")
+            judge_eval = self._judge_report(query, report, evidence, sources)
+            self._event(trace, run, "eval", "judge_eval_written", "已完成 LLM-as-Judge 测评。", {"llm_calls": self.llm_calls})
+            eval_result = build_eval_result(
+                query=query,
+                retriever=retriever,
+                research_brief=research_brief,
+                sources=sources,
+                evidence=evidence,
+                claim_graph=claim_graph,
+                report=report,
+                llm_calls=self.llm_calls,
+                judge_eval=judge_eval,
+            )
+            self._event(trace, run, "llm", "storm_report_started", "正在调用 LLM 生成 STORM-style 结构化章节报告。")
+            storm_report = self._storm_report(query, research_brief, sources, evidence, eval_result)
+
+            write_json(run.output_paths["workflow"], workflow)
+            write_json(run.output_paths["research_brief"], research_brief)
+            write_json(run.output_paths["sources"], sources)
+            write_json(run.output_paths["compressed_context"], compressed_context)
+            write_json(run.output_paths["evidence_cards"], [card.model_dump() for card in evidence])
+            write_json(run.output_paths["claim_graph"], claim_graph)
+            write_json(run.output_paths["eval"], eval_result)
+            write_json(run.output_paths["reuse_map"], reuse_map)
+            Path(run.output_paths["report"]).write_text(report, encoding="utf-8")
+            Path(run.output_paths["storm_report"]).write_text(storm_report, encoding="utf-8")
+
+            self._event(trace, run, "report", "storm_report_written", "已生成 STORM-style 结构化章节报告。")
+            run = self.store.update_status(run, "completed")
+            self._event(trace, run, "run", "run_completed", "研究任务已完成。", {"llm_calls": self.llm_calls})
+            return run
+        except Exception as exc:
+            self._event(trace, run, "run", "run_failed", str(exc))
+            self.store.update_status(run, "failed")
+            raise
+
+    def _research_brief(self, query: str) -> dict[str, Any]:
+        if self._can_use_llm():
+            text = self._complete(
+                [
+                    {"role": "system", "content": "你是 Deep Research 研究规划 Agent。只输出 JSON。"},
+                    {
+                        "role": "user",
+                        "content": (
+                            "为下面问题生成研究计划，JSON 字段：question, sub_questions, search_queries, method。"
+                            f"\n问题：{query}"
+                        ),
+                    },
+                ],
+                temperature=0.1,
+            )
+            return parse_json_object(text)
+
+        self._ensure_llm_optional()
+        return {
+            "question": query,
+            "sub_questions": [
+                f"{query} 的背景和现状是什么？",
+                f"{query} 的关键证据和分歧在哪里？",
+                f"{query} 对个人决策有什么影响？",
+            ],
+            "search_queries": [query, f"{query} 最新趋势", f"{query} 风险 机会"],
+            "method": "clarify -> retrieve -> extract evidence -> claim graph -> cited report",
+        }
+
+    def _retrieve_candidates(
+        self,
+        query: str,
+        research_brief: dict[str, Any],
+        retriever: str,
+        max_sources: int,
+    ) -> list[dict[str, str]]:
+        search_queries = [str(item).strip() for item in research_brief.get("search_queries", []) if str(item).strip()]
+        if query not in search_queries:
+            search_queries.insert(0, query)
+        search_queries = search_queries[:3]
+        per_query = max(1, min(max_sources, 4))
+        candidates: list[dict[str, str]] = []
+        for query_index, search_query in enumerate(search_queries, start=1):
+            for source in retrieve_sources(search_query, retriever, per_query):
+                enriched = dict(source)
+                enriched["search_query"] = search_query
+                enriched["retrieval_round"] = str(query_index)
+                candidates.append(enriched)
+        return candidates
+
+    @staticmethod
+    def _compress_context(sources: list[dict[str, str]]) -> dict[str, Any]:
+        summaries = [
+            {
+                "source_id": source["source_id"],
+                "title": source["title"],
+                "url": source["url"],
+                "text": (source.get("content") or source.get("snippet") or "")[:1800],
+            }
+            for source in sources
+        ]
+        return {
+            "source_count": len(sources),
+            "source_ids": [source["source_id"] for source in sources],
+            "summaries": summaries,
+        }
+
+    def _evidence_cards(self, query: str, sources: list[dict[str, str]]) -> list[EvidenceCard]:
+        if self._can_use_llm():
+            text = self._complete(
+                [
+                    {"role": "system", "content": "你是证据抽取 Agent。只输出 JSON。"},
+                    {
+                        "role": "user",
+                        "content": (
+                            "基于来源为研究问题抽取 4-8 张证据卡片。"
+                            "JSON 字段：cards，每项包含 evidence_id, source_url, title, claim, quote, confidence。"
+                            "quote 必须来自来源文本或忠实压缩来源摘要。"
+                            f"\n问题：{query}\n来源：\n{_sources_for_prompt(sources)}"
+                        ),
+                    },
+                ],
+                temperature=0.1,
+            )
+            payload = parse_json_object(text)
+            return [EvidenceCard.model_validate(_normalize_evidence_card(card)) for card in payload.get("cards", [])]
+
+        self._ensure_llm_optional()
+        return [
+            EvidenceCard(
+                evidence_id=source["source_id"].replace("src", "ev"),
+                source_url=source["url"],
+                title=source["title"],
+                claim=source["snippet"],
+                quote=(source.get("content") or source["snippet"])[:500],
+                confidence=0.78,
+            )
+            for source in sources
+        ]
+
+    @staticmethod
+    def _claim_graph(query: str, evidence: list[EvidenceCard]) -> dict[str, Any]:
+        claim_id = "claim-main"
+        return {
+            "nodes": [
+                {"id": claim_id, "type": "claim", "text": f"“{query}”需要结合多来源证据做分层判断。"},
+                *[
+                    {"id": card.evidence_id, "type": "evidence", "text": card.claim, "source_url": card.source_url}
+                    for card in evidence
+                ],
+            ],
+            "edges": [{"from": card.evidence_id, "to": claim_id, "type": "supports"} for card in evidence],
+        }
+
+    def _report(
+        self,
+        query: str,
+        research_brief: dict[str, Any],
+        sources: list[dict[str, str]],
+        evidence: list[EvidenceCard],
+        claim_graph: dict[str, Any],
+        eval_result: dict[str, Any],
+    ) -> str:
+        if self._can_use_llm():
+            return self._complete(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是严谨的中文 Deep Research 报告 Agent。"
+                            "必须结论先行，所有关键判断都带来源编号，如 [src-web-001]。"
+                            "不要写空话，不要只复述流程。"
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            "请生成一份可阅读的研究报告，必须包含这些 Markdown 二级标题："
+                            "核心结论、证据表、分歧与风险、行动建议、证据链与测评。"
+                            f"\n研究问题：{query}"
+                            f"\n研究计划：{research_brief}"
+                            f"\n来源：\n{_sources_for_prompt(sources)}"
+                            f"\n来源质量评分：{score_sources(sources)}"
+                            f"\n证据卡片：{[card.model_dump() for card in evidence]}"
+                            f"\nClaim Graph：{claim_graph}"
+                            f"\nEval：{eval_result}"
+                        ),
+                    },
+                ],
+                temperature=0.25,
+            )
+
+        self._ensure_llm_optional()
+        source_lines = [f"| {s['source_id']} | {s['title']} | {s['snippet']} |" for s in sources]
+        evidence_lines = [f"- [{card.evidence_id}] {card.claim} 来源：{card.source_url}" for card in evidence]
+        return "\n".join(
+            [
+                f"# {query} 研究报告",
+                "",
+                "## 核心结论",
+                "",
+                "当前问题不能用单一宏观叙事判断，应该拆成岗位需求、候选人区分度、AI 工具影响和个人行动策略。校招岗位更看重可验证项目，低区分度简历会更难通过筛选。",
+                "",
+                "## 证据表",
+                "",
+                "| 来源 | 标题 | 关键证据 |",
+                "|---|---|---|",
+                *source_lines,
+                "",
+                "## 分歧与风险",
+                "",
+                "- 不要只用宏观就业难下结论，需要区分城市、学历、方向、项目质量和求职策略。",
+                "- Demo 来源只能用于测试，真实分析应使用 Agent-Reach / Exa + LLM 综合。",
+                "",
+                "## 行动建议",
+                "",
+                "- 把简历项目做成能运行、能观测、能评测、能解释取舍的完整系统。",
+                "- 每个项目点都绑定可展示产物：报告、证据、Trace、Eval、Dashboard。",
+                "",
+                "## 证据链与测评",
+                "",
+                *evidence_lines,
+                "",
+                f"- Claim 支撑率：{eval_result['claim_support_ratio']}",
+                f"- 引用覆盖率：{eval_result['citation_coverage']}",
+                f"- 来源多样性：{eval_result['source_diversity']}",
+            ]
+        )
+
+    def _judge_report(
+        self,
+        query: str,
+        report: str,
+        evidence: list[EvidenceCard],
+        sources: list[dict[str, str]],
+    ) -> dict[str, Any] | None:
+        if not self._can_use_llm():
+            return None
+        text = self._complete(
+            [
+                {"role": "system", "content": "你是 Deep Research 评测 Judge。只输出 JSON。"},
+                {
+                    "role": "user",
+                    "content": (
+                        "评估研究报告质量。JSON 字段：overall_score, rubric, missing_points, weak_claims。"
+                        "rubric 必须包含 coverage, factuality, citation_validity, depth, actionability，分数 0-1。"
+                        f"\n研究问题：{query}"
+                        f"\n报告：{report[:5000]}"
+                        f"\n证据卡片：{[card.model_dump() for card in evidence]}"
+                        f"\n来源：{sources}"
+                    ),
+                },
+            ],
+            temperature=0.0,
+        )
+        payload = parse_json_object(text)
+        payload["judge"] = "llm-as-judge"
+        return payload
+
+    def _storm_report(
+        self,
+        query: str,
+        research_brief: dict[str, Any],
+        sources: list[dict[str, str]],
+        evidence: list[EvidenceCard],
+        eval_result: dict[str, Any],
+    ) -> str:
+        outline = _storm_outline(research_brief, evidence)
+        references = _reference_lines(sources)
+        if self._can_use_llm():
+            return self._complete(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "你是 STORM-style 知识整理报告 Agent。"
+                            "先给章节大纲，再按章节写百科式长报告。"
+                            "每个关键判断必须带来源编号，如 [src-agent-reach-001]。"
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            "生成 STORM-style Markdown 报告。必须包含："
+                            "## 章节大纲、## 正文、至少 3 个 ### 编号章节、## 参考资料。"
+                            f"\n研究问题：{query}"
+                            f"\n建议大纲：{outline}"
+                            f"\n研究计划：{research_brief}"
+                            f"\n证据卡片：{[card.model_dump() for card in evidence]}"
+                            f"\n来源：\n{_sources_for_prompt(sources)}"
+                            f"\n来源质量评分：{score_sources(sources)}"
+                            f"\nEval：{eval_result}"
+                        ),
+                    },
+                ],
+                temperature=0.25,
+            )
+
+        self._ensure_llm_optional()
+        body = []
+        for index, item in enumerate(outline, start=1):
+            related = evidence[(index - 1) :: max(1, len(outline))]
+            body.extend(
+                [
+                    f"### {index}. {item}",
+                    "",
+                    _section_summary(query, item, related),
+                    "",
+                ]
+            )
+        return "\n".join(
+            [
+                f"# {query} STORM-style 结构化报告",
+                "",
+                "> STORM-style：先组织章节大纲，再按章节综合证据并保留引用。",
+                "",
+                "## 章节大纲",
+                "",
+                *[f"{index}. {item}" for index, item in enumerate(outline, start=1)],
+                "",
+                "## 正文",
+                "",
+                *body,
+                "## 参考资料",
+                "",
+                *references,
+            ]
+        )
+
+    def _reuse_map(self, workflow: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "base_project": "langchain-ai/open_deep_research",
+            "user_facing_engine": "evidencegraph_deepresearch",
+            "runtime_reuse": "The local workflow keeps Open Deep Research's clarify/brief/research/final-report structure and adds real retrieval, page extraction, evidence cards, claim graph, eval, and dashboard.",
+            "copied_sources": [{"path": path} for path in workflow["copied_source_files"]]
+            + [
+                {"path": str(self.project_root / "vendor_src" / "open_deep_research" / "langgraph.json")},
+                {"path": str(self.project_root / "vendor_src" / "open_deep_research" / "LICENSE")},
+            ],
+        }
+
+    def _can_use_llm(self) -> bool:
+        if self.disable_llm:
+            return False
+        return not isinstance(self.llm, OpenAICompatibleLLM) or self.llm.configured
+
+    def _complete(self, messages: list[dict[str, str]], *, temperature: float) -> str:
+        self.llm_calls += 1
+        return self.llm.complete(messages, temperature=temperature)
+
+    def _ensure_llm_optional(self) -> None:
+        if self.require_llm:
+            raise RuntimeError("真实研究模式需要配置 OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL。")
+
+    @staticmethod
+    def _event(
+        trace: TraceWriter,
+        run: ResearchRun,
+        phase: str,
+        event_type: str,
+        message: str,
+        payload: dict[str, Any] | None = None,
+    ) -> None:
+        trace.append(TraceEvent(run_id=run.run_id, phase=phase, event_type=event_type, message=message, payload=payload or {}))
+
+
+def _sources_for_prompt(sources: list[dict[str, str]]) -> str:
+    blocks = []
+    for source in sources:
+        blocks.append(
+            "\n".join(
+                [
+                    f"source_id: {source['source_id']}",
+                    f"title: {source['title']}",
+                    f"url: {source['url']}",
+                    f"quality: {source.get('quality', {})}",
+                    f"snippet: {source.get('snippet', '')}",
+                    f"content: {(source.get('content') or '')[:3000]}",
+                ]
+            )
+        )
+    return "\n\n---\n\n".join(blocks)
+
+
+def _storm_outline(research_brief: dict[str, Any], evidence: list[EvidenceCard]) -> list[str]:
+    sub_questions = [str(item).strip() for item in research_brief.get("sub_questions", []) if str(item).strip()]
+    if len(sub_questions) >= 3:
+        return sub_questions[:5]
+    titles = [card.title for card in evidence[:3]]
+    fallback = ["背景与问题定义", "关键证据与趋势", "风险分歧与行动建议"]
+    return (sub_questions + titles + fallback)[: max(3, min(5, len(sub_questions + titles + fallback)))]
+
+
+def _reference_lines(sources: list[dict[str, str]]) -> list[str]:
+    return [f"- [{source['source_id']}] {source['title']}：{source['url']}" for source in sources]
+
+
+def _section_summary(query: str, heading: str, evidence: list[EvidenceCard]) -> str:
+    if not evidence:
+        return f"围绕“{query}”的“{heading}”部分仍需要补充更多来源。"
+    lines = [f"本节围绕“{heading}”整理证据："]
+    for card in evidence:
+        lines.append(f"- {card.claim} [{card.evidence_id}] 来源：{card.source_url}")
+    return "\n".join(lines)
+
+
+def _normalize_evidence_card(card: dict[str, Any]) -> dict[str, Any]:
+    normalized = dict(card)
+    confidence = normalized.get("confidence", 0.75)
+    normalized["confidence"] = _normalize_confidence(confidence)
+    normalized.setdefault("evidence_id", "ev-unknown")
+    normalized.setdefault("source_url", "")
+    normalized.setdefault("title", "")
+    normalized.setdefault("claim", "")
+    normalized.setdefault("quote", "")
+    return normalized
+
+
+def _normalize_confidence(value: Any) -> float:
+    if isinstance(value, int | float):
+        return _clamp_confidence(float(value))
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        label_map = {
+            "high": 0.9,
+            "medium": 0.65,
+            "mid": 0.65,
+            "low": 0.35,
+            "高": 0.9,
+            "中": 0.65,
+            "低": 0.35,
+        }
+        if cleaned in label_map:
+            return label_map[cleaned]
+        if cleaned.endswith("%"):
+            try:
+                return _clamp_confidence(float(cleaned.rstrip("%")) / 100)
+            except ValueError:
+                return 0.75
+        try:
+            return _clamp_confidence(float(cleaned))
+        except ValueError:
+            return 0.75
+    return 0.75
+
+
+def _clamp_confidence(value: float) -> float:
+    if value > 1:
+        value = value / 100
+    return round(min(1.0, max(0.0, value)), 4)
