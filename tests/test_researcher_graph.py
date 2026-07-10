@@ -55,17 +55,20 @@ class ScriptedModel:
 
     async def ainvoke(self, messages):
         self.invocations.append(messages)
-        return self.responses.pop(0)
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
 
-def researcher_state(*, max_tool_calls=2):
+def researcher_state(*, max_tool_calls=2, tool_call_iterations=0):
     return {
         "run_id": "run-1",
         "unit": ResearchUnit(unit_id="unit-1", topic="Python employment", status="planned"),
         "researcher_messages": [],
         "sources": [],
         "raw_notes": [],
-        "tool_call_iterations": 0,
+        "tool_call_iterations": tool_call_iterations,
         "budget": ResearchBudget(max_tool_calls_per_researcher=max_tool_calls),
     }
 
@@ -201,11 +204,179 @@ def test_cancellation_enters_compression_without_another_research_turn():
         retrieve=lambda query, retriever, max_sources: [],
         page_reader=lambda url: None,
     )
-    tools.cancel_requested = lambda run_id: True
-    graph = build_researcher_graph(model, tools)
+    graph = build_researcher_graph(model, tools, cancel_requested=lambda run_id: True)
 
     result = asyncio.run(graph.ainvoke(researcher_state()))
 
     assert result["tool_call_iterations"] == 0
     assert result["compressed_research"] == "Cancelled research summary."
     assert len(model.invocations) == 1
+
+
+def test_cancellation_before_tool_execution_preserves_tool_call_protocol():
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_web",
+                        "args": {"query": "Python jobs", "max_results": 1},
+                        "id": "search-1",
+                        "type": "tool_call",
+                    },
+                    {
+                        "name": "read_page",
+                        "args": {"url": "https://example.com/jobs"},
+                        "id": "read-1",
+                        "type": "tool_call",
+                    },
+                ],
+            ),
+            AIMessage(content="Cancelled after planning tools."),
+        ]
+    )
+    tool_calls = []
+    cancellation_checks = iter([False, True])
+    tools = RuntimeTools(
+        retrieve=lambda query, retriever, max_sources: tool_calls.append("search"),
+        page_reader=lambda url: tool_calls.append("read"),
+    )
+    graph = build_researcher_graph(
+        model,
+        tools,
+        cancel_requested=lambda run_id: next(cancellation_checks),
+    )
+
+    result = asyncio.run(graph.ainvoke(researcher_state()))
+
+    cancellation_messages = [
+        message
+        for message in result["researcher_messages"]
+        if isinstance(message, ToolMessage)
+    ]
+    assert tool_calls == []
+    assert [message.tool_call_id for message in cancellation_messages] == ["search-1", "read-1"]
+    assert all("cancel" in str(message.content).lower() for message in cancellation_messages)
+    assert result["compressed_research"] == "Cancelled after planning tools."
+
+
+def test_researcher_at_budget_compresses_before_another_model_or_tool_round():
+    model = ScriptedModel([AIMessage(content="Already-budgeted summary.")])
+    tool_calls = []
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(
+            retrieve=lambda query, retriever, max_sources: tool_calls.append("search"),
+            page_reader=lambda url: tool_calls.append("read"),
+        ),
+    )
+
+    result = asyncio.run(
+        graph.ainvoke(researcher_state(max_tool_calls=2, tool_call_iterations=2))
+    )
+
+    assert tool_calls == []
+    assert result["tool_call_iterations"] == 2
+    assert result["compressed_research"] == "Already-budgeted summary."
+    assert len(model.invocations) == 1
+
+
+def test_compression_retries_up_to_three_attempts_then_succeeds():
+    model = ScriptedModel(
+        [
+            AIMessage(content="Enough evidence."),
+            RuntimeError("compression failure 1"),
+            RuntimeError("compression failure 2"),
+            AIMessage(content="Recovered compression."),
+        ]
+    )
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(retrieve=lambda query, retriever, max_sources: [], page_reader=lambda url: None),
+    )
+
+    result = asyncio.run(graph.ainvoke(researcher_state()))
+
+    assert result["compressed_research"] == "Recovered compression."
+    assert len(model.invocations) == 4
+
+
+def test_compression_exhaustion_returns_serializable_terminal_fallback():
+    model = ScriptedModel(
+        [
+            AIMessage(content="Uncompressed evidence."),
+            RuntimeError("compression failure 1"),
+            RuntimeError("compression failure 2"),
+            RuntimeError("compression failure 3"),
+        ]
+    )
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(retrieve=lambda query, retriever, max_sources: [], page_reader=lambda url: None),
+    )
+
+    result = asyncio.run(graph.ainvoke(researcher_state()))
+
+    assert result["compressed_research"] == (
+        "Error synthesizing research report: maximum compression attempts exceeded"
+    )
+    assert result["raw_notes"] == ["Uncompressed evidence."]
+    assert result["unit"].status == "completed"
+    assert len(model.invocations) == 4
+
+
+def test_failed_search_can_recover_with_a_later_successful_search():
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_web",
+                        "args": {"query": "first query", "max_results": 1},
+                        "id": "search-1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_web",
+                        "args": {"query": "recovery query", "max_results": 1},
+                        "id": "search-2",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(content="Recovered research summary."),
+        ]
+    )
+    attempts = 0
+
+    def retrieve_with_recovery(query, retriever, max_sources):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("temporary search failure")
+        return [
+            {
+                "title": "Recovered source",
+                "url": "https://example.com/recovered",
+                "snippet": query,
+            }
+        ]
+
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(retrieve=retrieve_with_recovery, page_reader=lambda url: None),
+    )
+
+    result = asyncio.run(graph.ainvoke(researcher_state(max_tool_calls=2)))
+
+    assert result["unit"].status == "completed"
+    assert result["unit"].error is None
+    assert result["sources"][0]["research_unit_ids"] == ["unit-1"]
+    assert result["compressed_research"] == "Recovered research summary."

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -27,13 +28,20 @@ class ResearchComplete(BaseModel):
     pass
 
 
-def build_researcher_graph(model: Any, tools: RuntimeTools):
+def build_researcher_graph(
+    model: Any,
+    tools: RuntimeTools,
+    *,
+    cancel_requested: Callable[[str], bool | Awaitable[bool]] = lambda run_id: False,
+):
     research_model = model.bind_tools([search_web, read_page, ResearchComplete])
 
     async def researcher(
         state: ResearcherState,
     ) -> Command[Literal["researcher_tools", "compress_research"]]:
-        if await _cancel_requested(tools, state.get("run_id", "")):
+        if await _cancel_requested(cancel_requested, state.get("run_id", "")):
+            return Command(goto="compress_research")
+        if state["budget"].researcher_exhausted(state.get("tool_call_iterations", 0)):
             return Command(goto="compress_research")
 
         unit = state["unit"]
@@ -64,6 +72,22 @@ def build_researcher_graph(model: Any, tools: RuntimeTools):
         most_recent_message = messages[-1]
         tool_calls = getattr(most_recent_message, "tool_calls", [])
 
+        if await _cancel_requested(cancel_requested, state.get("run_id", "")):
+            cancellation_outputs = [
+                ToolMessage(
+                    content="Research cancelled before tool execution.",
+                    name=tool_call["name"],
+                    tool_call_id=tool_call["id"],
+                )
+                for tool_call in tool_calls
+            ]
+            update = (
+                {"researcher_messages": cancellation_outputs}
+                if cancellation_outputs
+                else None
+            )
+            return Command(goto="compress_research", update=update)
+
         if not tool_calls:
             return Command(goto="compress_research")
 
@@ -89,7 +113,6 @@ def build_researcher_graph(model: Any, tools: RuntimeTools):
         should_finish = (
             any(tool_call["name"] == "ResearchComplete" for tool_call in tool_calls)
             or state["budget"].researcher_exhausted(state.get("tool_call_iterations", 0))
-            or await _cancel_requested(tools, state.get("run_id", ""))
         )
         update: dict[str, Any] = {"researcher_messages": tool_outputs}
         if sources:
@@ -111,25 +134,35 @@ def build_researcher_graph(model: Any, tools: RuntimeTools):
             *researcher_messages,
             HumanMessage(content="Clean up and compress the research findings above."),
         ]
-        response = await model.ainvoke(compression_messages)
         raw_notes = "\n".join(
             str(message.content)
             for message in researcher_messages
             if isinstance(message, (AIMessage, ToolMessage)) and message.content
         )
+        compressed_research = (
+            "Error synthesizing research report: maximum compression attempts exceeded"
+        )
+        for _ in range(3):
+            try:
+                response = await model.ainvoke(compression_messages)
+                compressed_research = str(response.content)
+                break
+            except Exception:
+                continue
+
         sources = state.get("sources", [])
         failed = not sources and _all_executed_tools_failed(researcher_messages)
         unit = state["unit"].model_copy(
             update={
                 "status": "failed" if failed else "completed",
-                "summary": str(response.content),
+                "summary": compressed_research,
                 "source_ids": [source["source_id"] for source in sources],
                 "error": "All research tool calls failed" if failed else None,
             }
         )
         return {
             "unit": unit,
-            "compressed_research": str(response.content),
+            "compressed_research": compressed_research,
             "raw_notes": [raw_notes] if raw_notes else [],
             "error": unit.error,
         }
@@ -168,10 +201,10 @@ async def execute_tool_safely(
         return {"content": f"Error executing tool: {exc}", "failed": True}
 
 
-async def _cancel_requested(tools: RuntimeTools, run_id: str) -> bool:
-    checker = getattr(tools, "cancel_requested", None)
-    if checker is None:
-        return False
+async def _cancel_requested(
+    checker: Callable[[str], bool | Awaitable[bool]],
+    run_id: str,
+) -> bool:
     result = checker(run_id)
     if inspect.isawaitable(result):
         result = await result
