@@ -9,7 +9,7 @@ from evidencegraph_dr.llm import OpenAICompatibleLLM, ResearchLLM, parse_json_ob
 from evidencegraph_dr.models import EvidenceCard, ResearchRun, TraceEvent, create_run, utc_now
 from evidencegraph_dr.retriever import retrieve_sources
 from evidencegraph_dr.source_identity import content_hash, merge_sources
-from evidencegraph_dr.source_quality import score_sources, select_sources
+from evidencegraph_dr.source_quality import annotate_sources, score_sources, select_sources
 from evidencegraph_dr.storage import RunStore, TraceWriter, write_json
 from evidencegraph_dr.web_extract import PageReadResult, read_page
 from evidencegraph_dr.workflow import build_workflow, describe_workflow
@@ -72,7 +72,13 @@ class EvidenceGraphPipeline:
                 {"candidate_count": len(candidate_sources), "urls": [source["url"] for source in candidate_sources]},
             )
             sources, source_quality = select_sources(candidate_sources, max_sources=max_sources)
-            sources = self._enrich_sources(sources)
+            selection_metadata = {
+                key: source_quality[key]
+                for key in ("discarded_sources", "deduplicated_count", "candidate_count", "selected_count", "min_score")
+            }
+            sources = annotate_sources(self._enrich_sources(sources))
+            source_quality = score_sources(sources)
+            source_quality.update(selection_metadata)
             self._event(
                 trace,
                 run,

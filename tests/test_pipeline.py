@@ -285,6 +285,7 @@ def test_pipeline_enriches_selected_sources_before_evidence_generation(tmp_path)
     assert sources[0]["extraction_method"] == "jina_reader"
     assert sources[0]["content_hash"]
     assert sources[0]["content"].startswith("Official full page evidence")
+    assert "has_extractable_content" in sources[0]["quality"]["reasons"]
     assert any("Official full page evidence" in prompt for prompt in llm.calls)
 
 

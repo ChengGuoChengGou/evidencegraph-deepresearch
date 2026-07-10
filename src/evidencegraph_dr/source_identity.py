@@ -5,7 +5,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
-TRACKING_QUERY_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid", "ref", "source"}
+TRACKING_QUERY_KEYS = {"fbclid", "gclid", "mc_cid", "mc_eid"}
 
 
 def canonicalize_url(url: str) -> str:
@@ -46,7 +46,10 @@ def merge_sources(sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for source in sources:
         item = dict(source)
         canonical_url = canonicalize_url(str(item.get("url", "")))
-        fallback_payload = repr(sorted(item.items(), key=lambda pair: pair[0]))
+        fallback_payload = "\n".join(
+            str(item.get(field, "")).strip()
+            for field in ("title", "snippet", "content", "retriever")
+        )
         source_id = source_id_for_url(canonical_url, fallback_payload)
         item["source_id"] = source_id
         item["canonical_url"] = canonical_url
