@@ -9,7 +9,7 @@ from langgraph.graph import add_messages
 from pydantic import BaseModel, Field
 
 from evidencegraph_dr.runtime.config import ResearchBudget
-from evidencegraph_dr.source_identity import merge_sources
+from evidencegraph_dr.source_identity import canonicalize_url, merge_sources
 
 
 class ResearchUnit(BaseModel):
@@ -77,9 +77,27 @@ def merge_source_updates(
     current: list[dict[str, Any]] | None,
     updates: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
-    return merge_sources(
-        [_source_for_merge(source) for source in [*(current or []), *(updates or [])]]
-    )
+    sources = [*(current or []), *(updates or [])]
+    merged = merge_sources([_source_for_merge(source) for source in sources])
+    research_unit_ids_by_url: dict[str, list[str]] = {}
+
+    for source in sources:
+        canonical_url = canonicalize_url(
+            str(source.get("canonical_url") or source.get("url", ""))
+        )
+        if not canonical_url:
+            continue
+        research_unit_ids = research_unit_ids_by_url.setdefault(canonical_url, [])
+        for unit_id in source.get("research_unit_ids", []):
+            if unit_id not in research_unit_ids:
+                research_unit_ids.append(unit_id)
+
+    for source in merged:
+        research_unit_ids = research_unit_ids_by_url.get(source["canonical_url"])
+        if research_unit_ids:
+            source["research_unit_ids"] = research_unit_ids
+
+    return merged
 
 
 def _source_for_merge(source: dict[str, Any]) -> dict[str, Any]:
