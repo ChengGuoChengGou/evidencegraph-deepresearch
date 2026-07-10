@@ -8,6 +8,8 @@ from pathlib import Path
 from collections.abc import Callable
 from typing import Any
 
+from evidencegraph_dr.source_identity import canonicalize_url, source_id_for_url
+
 
 CommandRunner = Callable[[list[str]], str]
 
@@ -37,14 +39,15 @@ class AgentReachRetriever:
             raise RuntimeError("Agent-Reach/Exa 没有返回可解析的搜索结果。")
         return [
             {
-                "source_id": f"src-agent-reach-{index:03d}",
+                "source_id": source_id_for_url(item["url"]),
                 "title": item["title"],
                 "url": item["url"],
+                "canonical_url": canonicalize_url(item["url"]),
                 "snippet": item["snippet"],
-                "content": item["snippet"],
+                "content": "",
                 "retriever": "agent_reach",
             }
-            for index, item in enumerate(parsed[:max_sources], start=1)
+            for item in parsed[:max_sources]
         ]
 
 

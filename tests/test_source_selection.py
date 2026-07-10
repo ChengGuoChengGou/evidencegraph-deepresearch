@@ -32,3 +32,24 @@ def test_select_sources_deduplicates_scores_and_filters_low_quality_sources():
     assert selected[0]["quality"]["tier"] == "high"
     assert quality["discarded_sources"][0]["source_id"] == "src-b"
     assert quality["deduplicated_count"] == 1
+
+
+def test_quality_annotation_matches_each_source_url_even_when_ids_collide():
+    sources = [
+        {
+            "source_id": "duplicate",
+            "title": "Official report",
+            "url": "https://example.edu/report",
+            "snippet": "official report",
+        },
+        {
+            "source_id": "duplicate",
+            "title": "News article",
+            "url": "https://news.example.com/article",
+            "snippet": "news",
+        },
+    ]
+
+    selected, _ = select_sources(sources, max_sources=2)
+
+    assert all(source["quality"]["url"] == source["url"] for source in selected)

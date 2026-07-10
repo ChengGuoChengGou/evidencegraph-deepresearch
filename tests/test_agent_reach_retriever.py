@@ -2,6 +2,7 @@ import json
 
 from evidencegraph_dr.agent_reach_retriever import AgentReachRetriever, parse_exa_search_text
 from evidencegraph_dr.retriever import retrieve_sources
+from evidencegraph_dr.source_identity import source_id_for_url
 
 
 def test_parse_exa_search_text_extracts_results():
@@ -49,15 +50,17 @@ Graduate-targeted AI engineer postings grew 31.1% year-on-year.
 
     retriever = AgentReachRetriever(command_runner=runner)
     sources = retriever.search("研究当前计算机就业情况", max_sources=1)
+    expected_url = "https://hellochinatech.com/p/china-ai-labor-market"
 
     assert "exa.web_search_exa" in calls[0]
     assert sources == [
         {
-            "source_id": "src-agent-reach-001",
+            "source_id": source_id_for_url(expected_url),
             "title": "China AI Labor Market 2026",
-            "url": "https://hellochinatech.com/p/china-ai-labor-market",
+            "url": expected_url,
+            "canonical_url": expected_url,
             "snippet": "Graduate-targeted AI engineer postings grew 31.1% year-on-year.",
-            "content": "Graduate-targeted AI engineer postings grew 31.1% year-on-year.",
+            "content": "",
             "retriever": "agent_reach",
         }
     ]

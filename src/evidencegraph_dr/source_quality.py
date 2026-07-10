@@ -42,11 +42,10 @@ def score_sources(sources: list[dict[str, str]]) -> dict[str, Any]:
 
 
 def annotate_sources(sources: list[dict[str, str]]) -> list[dict[str, str]]:
-    quality_by_id = {item["source_id"]: item for item in score_sources(sources)["sources"]}
     annotated = []
     for source in sources:
         enriched = dict(source)
-        enriched["quality"] = quality_by_id.get(source["source_id"], {})
+        enriched["quality"] = _score_source(source)
         annotated.append(enriched)
     return annotated
 
