@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from evidencegraph_dr.eval import basic_metrics, build_eval_result
 from evidencegraph_dr.llm import OpenAICompatibleLLM, ResearchLLM, parse_json_object
-from evidencegraph_dr.models import EvidenceCard, ResearchRun, TraceEvent, create_run
+from evidencegraph_dr.models import EvidenceCard, ResearchRun, TraceEvent, create_run, utc_now
 from evidencegraph_dr.retriever import retrieve_sources
+from evidencegraph_dr.source_identity import content_hash, merge_sources
 from evidencegraph_dr.source_quality import score_sources, select_sources
 from evidencegraph_dr.storage import RunStore, TraceWriter, write_json
+from evidencegraph_dr.web_extract import PageReadResult, read_page
 from evidencegraph_dr.workflow import build_workflow, describe_workflow
 
 
@@ -22,6 +25,7 @@ class EvidenceGraphPipeline:
         llm: ResearchLLM | None = None,
         require_llm: bool = False,
         disable_llm: bool = False,
+        page_reader: Callable[[str], PageReadResult] | None = None,
     ):
         self.runs_dir = runs_dir
         self.project_root = project_root or Path(__file__).resolve().parents[2]
@@ -29,6 +33,8 @@ class EvidenceGraphPipeline:
         self.llm = llm or OpenAICompatibleLLM()
         self.require_llm = require_llm
         self.disable_llm = disable_llm
+        self.page_reader_is_default = page_reader is None
+        self.page_reader = page_reader or read_page
         self.llm_calls = 0
 
     def run(self, query: str, retriever: str = "agent_reach", max_sources: int = 5) -> ResearchRun:
@@ -66,6 +72,7 @@ class EvidenceGraphPipeline:
                 {"candidate_count": len(candidate_sources), "urls": [source["url"] for source in candidate_sources]},
             )
             sources, source_quality = select_sources(candidate_sources, max_sources=max_sources)
+            sources = self._enrich_sources(sources)
             self._event(
                 trace,
                 run,
@@ -178,7 +185,27 @@ class EvidenceGraphPipeline:
                 enriched["search_query"] = search_query
                 enriched["retrieval_round"] = str(query_index)
                 candidates.append(enriched)
-        return candidates
+        return merge_sources(candidates)
+
+    def _enrich_sources(self, sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        enriched_sources = []
+        for source in sources:
+            enriched = dict(source)
+            if self.page_reader_is_default and source.get("retriever") == "demo":
+                result = PageReadResult("", "unavailable", utc_now())
+            else:
+                result = self.page_reader(str(source.get("url", "")))
+            content = result.content.strip()
+            method = result.extraction_method
+            if not content:
+                content = str(source.get("snippet", "")).strip()
+                method = "search_snippet"
+            enriched["content"] = content
+            enriched["content_hash"] = content_hash(content)
+            enriched["extraction_method"] = method
+            enriched["fetched_at"] = result.fetched_at
+            enriched_sources.append(enriched)
+        return enriched_sources
 
     @staticmethod
     def _compress_context(sources: list[dict[str, str]]) -> dict[str, Any]:

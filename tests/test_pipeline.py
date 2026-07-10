@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
 
+import evidencegraph_dr.pipeline as pipeline_module
 from evidencegraph_dr.pipeline import EvidenceGraphPipeline
+from evidencegraph_dr.web_extract import PageReadResult
 
 
 class FakeResearchLLM:
@@ -250,3 +252,70 @@ def test_evidence_card_normalizes_string_confidence_from_llm(tmp_path):
     evidence = json.loads(Path(run.output_paths["evidence_cards"]).read_text(encoding="utf-8"))
 
     assert evidence[0]["confidence"] == 0.9
+
+
+def test_pipeline_enriches_selected_sources_before_evidence_generation(tmp_path):
+    llm = FakeResearchLLM()
+
+    def page_reader(url: str) -> PageReadResult:
+        return PageReadResult(
+            "Official full page evidence " * 30,
+            "jina_reader",
+            "2026-07-11T00:00:00+00:00",
+        )
+
+    run = EvidenceGraphPipeline(
+        runs_dir=tmp_path,
+        llm=llm,
+        require_llm=True,
+        page_reader=page_reader,
+    ).run(
+        query="研究当前计算机就业情况",
+        retriever="demo",
+        max_sources=2,
+    )
+
+    sources = json.loads(Path(run.output_paths["sources"]).read_text(encoding="utf-8"))
+    assert sources[0]["extraction_method"] == "jina_reader"
+    assert sources[0]["content_hash"]
+    assert sources[0]["content"].startswith("Official full page evidence")
+    assert any("Official full page evidence" in prompt for prompt in llm.calls)
+
+
+def test_pipeline_falls_back_to_search_snippet_when_page_reader_fails(tmp_path):
+    def page_reader(url: str) -> PageReadResult:
+        return PageReadResult("", "unavailable", "2026-07-11T00:00:00+00:00")
+
+    run = EvidenceGraphPipeline(
+        runs_dir=tmp_path,
+        disable_llm=True,
+        page_reader=page_reader,
+    ).run(
+        query="fallback",
+        retriever="demo",
+        max_sources=2,
+    )
+
+    sources = json.loads(Path(run.output_paths["sources"]).read_text(encoding="utf-8"))
+    assert sources[0]["content"] == sources[0]["snippet"]
+    assert sources[0]["extraction_method"] == "search_snippet"
+    assert sources[0]["content_hash"]
+
+
+def test_demo_pipeline_keeps_default_execution_offline(tmp_path, monkeypatch):
+    calls = []
+
+    def forbidden_reader(url: str) -> PageReadResult:
+        calls.append(url)
+        raise AssertionError("demo mode must not access the network")
+
+    monkeypatch.setattr(pipeline_module, "read_page", forbidden_reader)
+    run = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True).run(
+        query="offline demo",
+        retriever="demo",
+        max_sources=2,
+    )
+
+    sources = json.loads(Path(run.output_paths["sources"]).read_text(encoding="utf-8"))
+    assert calls == []
+    assert sources[0]["extraction_method"] == "search_snippet"
