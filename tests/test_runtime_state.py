@@ -83,6 +83,43 @@ def test_merge_source_updates_preserves_research_unit_provenance():
     assert merged[0]["research_unit_ids"] == ["unit-1", "unit-2"]
 
 
+def test_merge_source_updates_preserves_url_less_research_unit_provenance():
+    merged = merge_source_updates(
+        [
+            {
+                "title": "Shared report",
+                "snippet": "Shared evidence",
+                "research_unit_ids": ["unit-1"],
+            }
+        ],
+        [
+            {
+                "title": "Shared report",
+                "snippet": "Shared evidence",
+                "research_unit_ids": ["unit-2"],
+            }
+        ],
+    )
+
+    assert len(merged) == 1
+    assert merged[0]["research_unit_ids"] == ["unit-1", "unit-2"]
+
+
+def test_merge_source_updates_eliminates_duplicate_research_unit_ids():
+    merged = merge_source_updates(
+        [
+            {
+                "title": "Shared report",
+                "snippet": "Shared evidence",
+                "research_unit_ids": ["unit-1", "unit-1"],
+            }
+        ],
+        [],
+    )
+
+    assert merged[0]["research_unit_ids"] == ["unit-1"]
+
+
 def test_budget_has_deterministic_defaults():
     budget = ResearchBudget()
 

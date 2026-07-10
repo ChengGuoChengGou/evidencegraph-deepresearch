@@ -9,7 +9,7 @@ from langgraph.graph import add_messages
 from pydantic import BaseModel, Field
 
 from evidencegraph_dr.runtime.config import ResearchBudget
-from evidencegraph_dr.source_identity import canonicalize_url, merge_sources
+from evidencegraph_dr.source_identity import merge_sources
 
 
 class ResearchUnit(BaseModel):
@@ -78,22 +78,20 @@ def merge_source_updates(
     updates: list[dict[str, Any]] | None,
 ) -> list[dict[str, Any]]:
     sources = [*(current or []), *(updates or [])]
-    merged = merge_sources([_source_for_merge(source) for source in sources])
-    research_unit_ids_by_url: dict[str, list[str]] = {}
+    prepared_sources = [_source_for_merge(source) for source in sources]
+    merged = merge_sources(prepared_sources)
+    research_unit_ids_by_identity: dict[str, list[str]] = {}
 
-    for source in sources:
-        canonical_url = canonicalize_url(
-            str(source.get("canonical_url") or source.get("url", ""))
-        )
-        if not canonical_url:
-            continue
-        research_unit_ids = research_unit_ids_by_url.setdefault(canonical_url, [])
+    for source, prepared_source in zip(sources, prepared_sources, strict=True):
+        identity = _source_merge_identity(prepared_source)
+        research_unit_ids = research_unit_ids_by_identity.setdefault(identity, [])
         for unit_id in source.get("research_unit_ids", []):
             if unit_id not in research_unit_ids:
                 research_unit_ids.append(unit_id)
 
     for source in merged:
-        research_unit_ids = research_unit_ids_by_url.get(source["canonical_url"])
+        identity = source["canonical_url"] or source["source_id"]
+        research_unit_ids = research_unit_ids_by_identity.get(identity)
         if research_unit_ids:
             source["research_unit_ids"] = research_unit_ids
 
@@ -106,3 +104,8 @@ def _source_for_merge(source: dict[str, Any]) -> dict[str, Any]:
     item.setdefault("search_query", item.get("search_queries", []))
     item.setdefault("retrieval_round", item.get("retrieval_rounds", []))
     return item
+
+
+def _source_merge_identity(source: dict[str, Any]) -> str:
+    normalized_source = merge_sources([source])[0]
+    return normalized_source["canonical_url"] or normalized_source["source_id"]
