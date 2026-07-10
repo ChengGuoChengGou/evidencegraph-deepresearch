@@ -76,28 +76,28 @@ Modify:
 - Produces importable SqliteSaver, ChatOpenAI, Command, Send, and interrupt APIs.
 - Produces a source map that every later copied or adapted function must update.
 
-- [ ] **Step 1: Add a failing dependency smoke test**
+- [ ] **Step 1: Add a failing dependency declaration test**
 
 Add this test to tests/test_workflow.py:
 
-    def test_runtime_dependencies_are_importable():
-        from langchain_openai import ChatOpenAI
-        from langgraph.checkpoint.sqlite import SqliteSaver
-        from langgraph.types import Command, Send, interrupt
+    from pathlib import Path
 
-        assert ChatOpenAI
-        assert SqliteSaver
-        assert Command
-        assert Send
-        assert interrupt
+
+    def test_runtime_dependencies_are_declared_and_locked():
+        root = Path(__file__).resolve().parents[1]
+        pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
+        lockfile = (root / "uv.lock").read_text(encoding="utf-8")
+        for dependency in ("langchain-openai", "langgraph-checkpoint-sqlite"):
+            assert dependency in pyproject
+            assert dependency in lockfile
 
 - [ ] **Step 2: Run the smoke test**
 
 Run:
 
-    python -m pytest tests/test_workflow.py::test_runtime_dependencies_are_importable -v
+    python -m pytest tests/test_workflow.py::test_runtime_dependencies_are_declared_and_locked -v
 
-Expected before pyproject update: the test may pass only because the developer machine has global packages. This does not satisfy the task until uv.lock records them.
+Expected: FAIL because pyproject.toml and uv.lock do not yet declare both runtime dependencies.
 
 - [ ] **Step 3: Add bounded dependency versions**
 
@@ -132,7 +132,15 @@ Create docs/code_reuse_map.md with this table:
     | models.py; trace_timeline.py | MiroMindAI/MiroThinker | apps/miroflow-agent/src/logging/task_logger.py | 1c4253f | Apache-2.0 | structured agent/tool event fields adapted |
     | runtime/tools.py | Panniantong/Agent-Reach | agent_reach/channels/exa_search.py; agent_reach/channels/web.py | e825f67 | MIT | existing Exa and web-reading integration retained |
 
-- [ ] **Step 6: Verify and commit**
+- [ ] **Step 6: Verify runtime imports**
+
+Run:
+
+    python -c "from langchain_openai import ChatOpenAI; from langgraph.checkpoint.sqlite import SqliteSaver; from langgraph.types import Command, Send, interrupt; print('runtime imports ok')"
+
+Expected: runtime imports ok.
+
+- [ ] **Step 7: Verify and commit**
 
 Run:
 
@@ -475,13 +483,13 @@ Commit:
 
 - [ ] **Step 1: Write failing parallel dispatch tests**
 
-Test one supervisor response containing two ConductResearch calls. The fake Researcher records start and finish timestamps and sleeps for 50 ms.
+Test one supervisor response containing two ConductResearch calls. The fake Researcher increments a shared active counter before waiting on an asyncio barrier and decrements it after release.
 
 Required assertions:
 
     assert len(result["research_units"]) == 2
     assert {unit.status for unit in result["research_units"]} == {"completed"}
-    assert elapsed < 0.09
+    assert concurrency_probe.max_active == 2
 
 Add a second test that sends the same topic twice and asserts only one ResearchUnit is created.
 
