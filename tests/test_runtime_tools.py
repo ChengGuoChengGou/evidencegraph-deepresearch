@@ -1,0 +1,67 @@
+import asyncio
+
+import pytest
+
+from evidencegraph_dr.runtime.model import ModelSettings, build_chat_model
+from evidencegraph_dr.runtime.tools import RuntimeTools
+from evidencegraph_dr.web_extract import PageReadResult
+
+
+def test_model_settings_reads_openai_compatible_environment(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.test/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "test-model")
+
+    settings = ModelSettings.from_env()
+
+    assert settings == ModelSettings(
+        api_key="test-key",
+        base_url="https://example.test/v1",
+        model="test-model",
+    )
+
+
+def test_build_chat_model_uses_openai_compatible_settings():
+    model = build_chat_model(
+        ModelSettings(api_key="test-key", base_url="https://example.test/v1", model="test-model")
+    )
+
+    assert model.model_name == "test-model"
+    assert str(model.openai_api_base).rstrip("/") == "https://example.test/v1"
+
+
+def test_build_chat_model_requires_api_key_and_model():
+    with pytest.raises(
+        RuntimeError,
+        match="LangGraph 真实研究模式需要 OPENAI_API_KEY 和 OPENAI_MODEL。",
+    ):
+        build_chat_model(ModelSettings(api_key="", base_url="", model=""))
+
+
+def test_search_tool_adds_research_unit_provenance():
+    def fake_retrieve(query, retriever, max_sources):
+        return [{"title": "A", "url": "https://example.com/a", "snippet": query, "retriever": retriever}]
+
+    tools = RuntimeTools(retrieve=fake_retrieve, page_reader=lambda url: None)
+
+    result = asyncio.run(tools.search("query", 2, "unit-1"))
+
+    assert result[0]["source_id"].startswith("src-web-")
+    assert result[0]["research_unit_ids"] == ["unit-1"]
+    assert result[0]["search_queries"] == ["query"]
+    assert result[0]["retrieval_rounds"] == ["1"]
+
+
+def test_read_tool_returns_serializable_page_result():
+    tools = RuntimeTools(
+        retrieve=lambda query, retriever, max_sources: [],
+        page_reader=lambda url: PageReadResult("evidence", "jina_reader", "2026-07-11T00:00:00+00:00"),
+    )
+
+    result = asyncio.run(tools.read("https://example.com/a"))
+
+    assert result == {
+        "content": "evidence",
+        "extraction_method": "jina_reader",
+        "fetched_at": "2026-07-11T00:00:00+00:00",
+    }
