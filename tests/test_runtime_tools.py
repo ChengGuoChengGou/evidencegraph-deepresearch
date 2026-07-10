@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 import pytest
 
@@ -65,3 +66,49 @@ def test_read_tool_returns_serializable_page_result():
         "extraction_method": "jina_reader",
         "fetched_at": "2026-07-11T00:00:00+00:00",
     }
+
+
+def test_search_tool_yields_to_the_event_loop_while_retrieving():
+    events: list[str] = []
+    started = threading.Event()
+    release_blocker = threading.Event()
+
+    def blocking_retrieve(query, retriever, max_sources):
+        started.set()
+        release_blocker.wait(timeout=1)
+        events.append("blocking_done")
+        return []
+
+    tools = RuntimeTools(retrieve=blocking_retrieve, page_reader=lambda url: None)
+
+    asyncio.run(_run_with_ticker(tools.search("query", 1, "unit-1"), events, started, release_blocker))
+
+    assert events == ["ticker", "blocking_done"]
+
+
+def test_read_tool_yields_to_the_event_loop_while_reading():
+    events: list[str] = []
+    started = threading.Event()
+    release_blocker = threading.Event()
+
+    def blocking_reader(url):
+        started.set()
+        release_blocker.wait(timeout=1)
+        events.append("blocking_done")
+        return PageReadResult("evidence", "jina_reader", "2026-07-11T00:00:00+00:00")
+
+    tools = RuntimeTools(retrieve=lambda query, retriever, max_sources: [], page_reader=blocking_reader)
+
+    asyncio.run(_run_with_ticker(tools.read("https://example.com/a"), events, started, release_blocker))
+
+    assert events == ["ticker", "blocking_done"]
+
+
+async def _run_with_ticker(operation, events, started, release_blocker):
+    async def ticker():
+        while not started.is_set():
+            await asyncio.sleep(0)
+        events.append("ticker")
+        release_blocker.set()
+
+    await asyncio.gather(operation, ticker())
