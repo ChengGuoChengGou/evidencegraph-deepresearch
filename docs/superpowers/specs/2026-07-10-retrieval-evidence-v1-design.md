@@ -1,141 +1,139 @@
-# Retrieval and Evidence V1 Design
+# 检索与证据 V1 设计
 
-## Goal
+## 目标
 
-Make every selected source uniquely identifiable, backed by real page content when available, and safe to cite across multiple search queries.
+确保每个入选来源都有唯一身份，在条件允许时使用真实网页正文，并且能够在多轮、多 Query 检索中被可靠引用。
 
-This phase deliberately does not replace the orchestration pipeline with the full multi-agent LangGraph runtime. It prepares trustworthy retrieval data for that later phase.
+本阶段不立即替换完整编排流程，也不同时引入多 Agent LangGraph。先建立可信的检索数据，再让后续研究流程复用这套数据接口。
 
-## Current Problems
+## 当前问题
 
-- Every Exa search call restarts source numbering at `001`, so different URLs can share one `source_id`.
-- Source quality annotations are joined by `source_id`, which can attach one page's quality metadata to another page.
-- Search snippets are stored as page content.
-- `web_extract.py` exists but is not called by the research pipeline.
-- Citation identifiers are therefore ambiguous and cannot reliably point back to one source.
+- 每次 Exa 搜索都会从 `001` 重新编号，不同 URL 可能拥有相同 `source_id`。
+- 来源质量信息通过 `source_id` 关联，编号冲突后可能把一个网页的质量信息附到另一个网页上。
+- 搜索摘要被直接保存为网页正文。
+- 项目虽然存在 `web_extract.py`，但研究主流程没有调用它。
+- 报告中的引用编号存在歧义，不能稳定回溯到唯一来源。
 
-## Considered Approaches
+## 方案对比
 
-### A. Minimal patch
+### 方案 A：最小补丁
 
-Generate a random UUID for each search result and call the existing page extraction function.
+为每条搜索结果生成随机 UUID，并调用现有网页提取函数。
 
-Advantages: very small change.
+优点：修改量最小。
 
-Disadvantages: duplicate URLs receive different identities, citations are not deterministic, and source data remains spread across unvalidated dictionaries.
+缺点：相同 URL 会获得不同身份，引用不可复现，来源数据仍由缺少约束的字典分散维护。
 
-### B. Focused source module
+### 方案 B：独立来源模块
 
-Introduce deterministic source identity and a page-reader interface, then enrich selected sources before evidence extraction.
+建立确定性的来源身份和网页读取接口，在证据抽取前补全入选来源的正文与元数据。
 
-Advantages: fixes the current correctness bug, creates a reusable retrieval seam, keeps the codebase small, and supports test doubles without network access.
+优点：能够修复当前数据错误，形成可复用的检索接缝，代码增量可控，也方便测试时替换网络实现。
 
-Disadvantages: requires coordinated changes across retriever, source selection, pipeline, and tests.
+缺点：Retriever、来源筛选、Pipeline 和测试需要配套调整。
 
-### C. Full research-runtime replacement
+### 方案 C：立即替换完整研究运行时
 
-Move immediately to the latest Open Deep Research graph and rebuild retrieval inside it.
+直接接入最新版 Open Deep Research Graph，并在新 Graph 中重建检索流程。
 
-Advantages: reaches the long-term architecture sooner.
+优点：更快接近最终多 Agent 架构。
 
-Disadvantages: mixes retrieval correctness, orchestration, persistence, and multi-agent behavior in one risky change. Failures would be hard to localize.
+缺点：一次变更同时涉及检索、编排、持久化和多 Agent，问题出现后难以定位，也容易破坏当前可运行版本。
 
-## Decision
+## 设计决策
 
-Use approach B. Complete source correctness first, then use the same source interface from the later LangGraph runtime.
+采用方案 B。先保证来源和引用正确，再让第二阶段的 LangGraph 研究运行时复用同一套来源接口。
 
-## Source Identity
+## 来源身份
 
-Add a source utility module responsible for:
+新增来源工具模块，统一负责以下行为：
 
-- Canonicalizing URLs by normalizing scheme/host, removing fragments, removing common tracking query parameters, and sorting remaining query parameters.
-- Producing a deterministic `source_id` from the canonical URL using a short SHA-256 digest.
-- Calculating a content hash after successful page extraction.
-- Merging duplicate search results while retaining all search queries and retrieval rounds that discovered the source.
+- 规范化 URL，包括统一协议和域名、删除 Fragment、删除常见跟踪参数、排序保留的 Query 参数。
+- 使用规范化 URL 的短 SHA-256 摘要生成稳定的 `source_id`。
+- 成功读取正文后生成 `content_hash`。
+- 按规范化 URL 合并重复搜索结果，同时保留发现该来源的所有 Query 和检索轮次。
 
-The invariant is: one canonical URL has one stable `source_id` within and across runs.
+核心约束：同一个规范化 URL 在单次运行和不同运行中都应获得相同的 `source_id`。
 
-## Page Reading
+## 网页正文读取
 
-The page-reader interface accepts a URL and returns extracted text plus extraction metadata.
+网页读取接口接收 URL，返回正文和提取元数据。默认实现按以下顺序降级：
 
-The default implementation uses this ordered fallback:
+1. 调用 `https://r.jina.ai/<原始 URL>` 获取适合大模型阅读的正文。
+2. 使用 HTTP 直接请求网页，并通过 BeautifulSoup 提取文本。
+3. 两种正文读取方式都失败时，保留原始搜索摘要。
 
-1. Jina Reader at `https://r.jina.ai/<original-url>`.
-2. Direct HTTP retrieval and BeautifulSoup extraction.
-3. Existing search snippet when both readers fail.
-
-Each selected source records:
+每个入选来源保存以下字段：
 
 - `canonical_url`
 - `content`
 - `content_hash`
-- `extraction_method`: `jina_reader`, `direct_html`, or `search_snippet`
+- `extraction_method`：`jina_reader`、`direct_html` 或 `search_snippet`
 - `fetched_at`
 - `search_queries`
 - `retrieval_rounds`
 
-Jina and direct HTTP failures are recoverable and must not fail the entire research run when a search snippet exists.
+Jina Reader 或直接请求失败属于可恢复异常。只要搜索摘要存在，就不能让整个研究任务失败。
 
-## Pipeline Data Flow
+## Pipeline 数据流
 
 ```text
-research brief
--> search each query
--> assign deterministic identity
--> merge duplicates by canonical URL
--> source quality selection
--> read full content for selected sources
--> context compression
--> evidence extraction
--> report and evaluation
+生成研究计划
+-> 执行多 Query 搜索
+-> 分配确定性来源身份
+-> 按规范化 URL 合并重复结果
+-> 来源质量筛选
+-> 读取入选来源的真实正文
+-> 上下文压缩
+-> 证据抽取
+-> 报告生成和测评
 ```
 
-Only selected sources are fully read, limiting latency and external requests.
+只读取最终入选来源的完整正文，避免对所有候选网页发起请求，控制延迟和外部调用数量。
 
-## Module Changes
+## 模块调整
 
-- `source_identity.py`: URL canonicalization, deterministic IDs, content hashes, duplicate merging.
-- `web_extract.py`: page-reader result and Jina/direct fallback implementation.
-- `agent_reach_retriever.py`: assign deterministic source IDs instead of per-call counters.
-- `source_quality.py`: annotate each source directly rather than joining annotations through a collision-prone ID map.
-- `pipeline.py`: merge candidates and enrich selected sources before compression and evidence extraction.
+- `source_identity.py`：URL 规范化、确定性 ID、内容哈希和重复来源合并。
+- `web_extract.py`：网页读取结果结构，以及 Jina Reader、直接 HTML 请求的降级实现。
+- `agent_reach_retriever.py`：使用确定性来源 ID，不再按每次调用的结果序号生成 ID。
+- `source_quality.py`：直接为当前来源计算质量信息，不再通过可能冲突的 ID 二次关联。
+- `pipeline.py`：合并候选来源，在上下文压缩和证据抽取前补全正文。
 
-The Pipeline receives the page reader through constructor injection. Production uses the default reader; tests use a deterministic local adapter.
+Pipeline 通过构造参数接收网页读取器。生产环境使用默认实现，测试使用无网络的确定性 Adapter。
 
-## Error Handling
+## 异常处理
 
-- Invalid or empty URLs receive a deterministic fallback identity based on the source payload.
-- Reader timeouts and non-success responses fall through to the next adapter.
-- Empty page text falls back to the search snippet.
-- A source without page text or snippet is discarded by quality selection.
-- Existing run artifacts remain JSON-compatible.
+- URL 为空或无效时，根据来源字段生成稳定的后备身份。
+- 网页读取超时、非成功响应和空正文会自动尝试下一个 Adapter。
+- 所有正文读取方式失败时，使用搜索摘要并标记为 `search_snippet`。
+- 同时缺少正文和摘要的来源由质量筛选模块剔除。
+- 已有运行产物继续保持 JSON 兼容。
 
-## Test Strategy
+## 测试策略
 
-Tests are written before production changes and must initially fail for the intended reason.
+所有生产代码修改前先编写测试，并确认测试因为目标行为缺失而失败。
 
-Required tests:
+必须覆盖以下测试：
 
-1. Two query rounds returning different URLs never share a `source_id`.
-2. The same URL with tracking parameters merges into one source.
-3. Quality metadata always describes the source URL it is attached to.
-4. A successful page reader replaces the search snippet with real content and records a content hash.
-5. Reader failure preserves the snippet and marks `search_snippet` fallback.
-6. Pipeline evidence prompts receive enriched page content.
-7. Existing API and artifact tests remain green.
+1. 两个检索轮次返回不同 URL 时，不得生成相同 `source_id`。
+2. 同一个 URL 带不同跟踪参数时，应合并为一个来源。
+3. 来源质量信息中的 URL 必须与当前来源 URL 一致。
+4. 网页读取成功后，应使用真实正文并保存 `content_hash`。
+5. 网页读取失败后，应保留搜索摘要并标记 `search_snippet`。
+6. Evidence Prompt 必须接收到补全后的网页正文。
+7. 现有 API、Pipeline 和 Artifact 测试继续通过。
 
-## Completion Criteria
+## 完成标准
 
-- No duplicate `source_id` values point to different canonical URLs.
-- No source contains quality metadata for a different URL.
-- Selected sources attempt full-page extraction before evidence generation.
-- Extraction method and content hash are persisted in `sources.json`.
-- All existing and new tests pass.
+- 不同规范化 URL 不得共享同一个 `source_id`。
+- 来源不得携带其他 URL 的质量信息。
+- 入选来源必须在证据生成前尝试读取真实正文。
+- `sources.json` 必须保存正文提取方式和内容哈希。
+- 所有现有测试和新增测试通过。
 
-## Deferred Work
+## 延后工作
 
-- Supervisor and Researcher LangGraph subgraphs.
-- SQLite/Postgres checkpointing, resume, cancel, and retry.
-- Multi-claim evidence graph and semantic citation evaluation.
-- Streaming Dashboard and rendered Markdown citations.
+- Supervisor 和 Researcher LangGraph 子图。
+- SQLite 或 PostgreSQL Checkpoint、任务恢复、取消和重试。
+- 多 Claim 证据图和引用语义测评。
+- Dashboard 实时流式进度、Markdown 渲染和可点击引用。
