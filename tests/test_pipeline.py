@@ -156,11 +156,17 @@ def test_pipeline_generates_evidencegraph_artifacts(tmp_path, monkeypatch):
     evidence = json.loads(Path(run.output_paths["evidence_cards"]).read_text(encoding="utf-8"))
     claim_graph = json.loads(Path(run.output_paths["claim_graph"]).read_text(encoding="utf-8"))
     eval_result = json.loads(Path(run.output_paths["eval"]).read_text(encoding="utf-8"))
+    sources = json.loads(Path(run.output_paths["sources"]).read_text(encoding="utf-8"))
 
     assert evidence[0]["source_url"]
     assert claim_graph["nodes"][0]["type"] == "claim"
     assert eval_result["basic_metrics"]["claim_support_ratio"] == 1.0
     assert "source_quality" in eval_result
+    assert sources[0]["canonical_url"]
+    assert sources[0]["content_hash"]
+    assert sources[0]["extraction_method"] in {"jina_reader", "direct_html", "search_snippet"}
+    assert isinstance(sources[0]["search_queries"], list)
+    assert isinstance(sources[0]["retrieval_rounds"], list)
 
 
 def test_pipeline_records_open_deep_research_source_reuse(tmp_path, monkeypatch):
