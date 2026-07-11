@@ -61,8 +61,11 @@ def create_run(*, runs_dir: Path, query: str, retriever: str, max_sources: int) 
         output_paths={
             "state": str(run_dir / "run_state.json"),
             "trace": str(run_dir / "trace.jsonl"),
+            "checkpoint": str(run_dir / "checkpoint.sqlite"),
+            "control": str(run_dir / "control.json"),
             "workflow": str(run_dir / "workflow.json"),
             "research_brief": str(run_dir / "research_brief.json"),
+            "research_units": str(run_dir / "research_units.json"),
             "sources": str(run_dir / "sources.json"),
             "compressed_context": str(run_dir / "compressed_context.json"),
             "evidence_cards": str(run_dir / "evidence_cards.json"),

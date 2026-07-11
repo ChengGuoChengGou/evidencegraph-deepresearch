@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from evidencegraph_dr.models import ResearchRun, TraceEvent, utc_now
+from evidencegraph_dr.runtime.control import RunControl
 
 
 class RunStore:
@@ -14,6 +15,10 @@ class RunStore:
 
     def save(self, run: ResearchRun) -> ResearchRun:
         Path(run.output_paths["state"]).write_text(run.model_dump_json(indent=2), encoding="utf-8")
+        if control_value := run.output_paths.get("control"):
+            control_path = Path(control_value)
+            if not control_path.exists():
+                control_path.write_text(RunControl().model_dump_json(indent=2), encoding="utf-8")
         return run
 
     def update_status(self, run: ResearchRun, status: str) -> ResearchRun:

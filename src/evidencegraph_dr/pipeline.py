@@ -1,17 +1,19 @@
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.types import Command
 
 from evidencegraph_dr.eval import basic_metrics, build_eval_result
 from evidencegraph_dr.llm import OpenAICompatibleLLM, ResearchLLM, parse_json_object
 from evidencegraph_dr.models import EvidenceCard, ResearchRun, TraceEvent, create_run, utc_now
 from evidencegraph_dr.retriever import retrieve_sources
+from evidencegraph_dr.runtime.checkpoint import checkpoint_context, graph_config
 from evidencegraph_dr.runtime.config import ResearchBudget
+from evidencegraph_dr.runtime.control import RunControlStore
 from evidencegraph_dr.runtime.graph import RuntimeDependencies, build_research_graph
 from evidencegraph_dr.runtime.model import ModelSettings, build_chat_model
 from evidencegraph_dr.runtime.researcher import build_researcher_graph
@@ -66,21 +68,72 @@ class EvidenceGraphPipeline:
 
     def run_existing(self, run: ResearchRun) -> ResearchRun:
         """Run the existing public pipeline API through the main LangGraph."""
-        run = self._with_research_units_path(run)
+        run = self._with_runtime_paths(run)
         self.store.save(run)
+        return self._execute_existing(run, resume=False)
+
+    def resume_existing(self, run_id: str) -> ResearchRun:
+        run = self._with_runtime_paths(self.store.get(run_id))
+        RunControlStore(run.output_paths["control"]).clear_pause()
+        self.store.save(run)
+        return self._execute_existing(run, resume=True)
+
+    def _execute_existing(self, run: ResearchRun, *, resume: bool) -> ResearchRun:
         trace = TraceWriter(run.output_paths["trace"])
-        self._event(trace, run, "run", "run_started", "研究任务已创建。", {"query": run.query, "retriever": run.retriever})
+        event_type = "run_resumed" if resume else "run_started"
+        self._event(trace, run, "run", event_type, "研究任务已创建。", {"query": run.query, "retriever": run.retriever})
         run = self.store.update_status(run, "running")
 
         try:
             workflow_holder: dict[str, dict[str, Any]] = {}
             dependencies = self._runtime_dependencies(run, trace, workflow_holder)
-            graph = build_research_graph(dependencies, dependencies.supervisor_graph)
-            workflow = describe_workflow(graph, self.project_root)
-            workflow_holder["value"] = workflow
+            state, checkpoint = self._invoke_graph(
+                run, dependencies, workflow_holder, trace, resume=resume
+            )
+            if checkpoint.interrupts:
+                run = self.store.update_status(run, "paused")
+                self._event(trace, run, "run", "run_paused", "pause_requested")
+                return run
+
+            run = self.store.update_status(run, state["status"])
+            if run.status == "completed":
+                self._event(trace, run, "report", "storm_report_written", "已生成 STORM-style 结构化章节报告。")
+                self._event(trace, run, "run", "run_completed", "研究任务已完成。", {"llm_calls": self.llm_calls})
+            elif run.status == "cancelled":
+                self._event(trace, run, "run", "run_cancelled", "cancel_requested")
+            return run
+        except Exception as exc:
+            self._event(trace, run, "run", "run_failed", str(exc))
+            self.store.update_status(run, "failed")
+            raise
+
+    def _invoke_graph(
+        self,
+        run: ResearchRun,
+        dependencies: RuntimeDependencies,
+        workflow_holder: dict[str, dict[str, Any]],
+        trace: TraceWriter,
+        *,
+        resume: bool,
+    ) -> tuple[dict[str, Any], Any]:
+        config = graph_config(run.run_id)
+        with checkpoint_context(run.output_paths["checkpoint"]) as checkpointer:
+            graph = build_research_graph(
+                dependencies,
+                dependencies.supervisor_graph,
+                checkpointer=checkpointer,
+            )
+            workflow_holder["value"] = describe_workflow(graph, self.project_root)
             self._event(trace, run, "workflow", "langgraph_compiled", "已编译 Open Deep Research 风格 LangGraph 状态流。")
-            state = asyncio.run(graph.ainvoke(
-                {
+            if resume:
+                checkpoint = graph.get_state(config)
+                graph_input = (
+                    Command(resume={"action": "continue"})
+                    if checkpoint.interrupts
+                    else None
+                )
+            else:
+                graph_input = {
                     "run_id": run.run_id,
                     "query": run.query,
                     "retriever": run.retriever,
@@ -88,15 +141,9 @@ class EvidenceGraphPipeline:
                     "budget": ResearchBudget(max_selected_sources=run.max_sources),
                     "status": run.status,
                 }
-            ))
-            self._event(trace, run, "report", "storm_report_written", "已生成 STORM-style 结构化章节报告。")
-            run = self.store.update_status(run, state["status"])
-            self._event(trace, run, "run", "run_completed", "研究任务已完成。", {"llm_calls": self.llm_calls})
-            return run
-        except Exception as exc:
-            self._event(trace, run, "run", "run_failed", str(exc))
-            self.store.update_status(run, "failed")
-            raise
+            state = graph.invoke(graph_input, config)
+            checkpoint = graph.get_state(config)
+        return state, checkpoint
 
     def _runtime_dependencies(
         self,
@@ -111,6 +158,7 @@ class EvidenceGraphPipeline:
         )
         researcher_graph = self.researcher_factory(runtime_model, runtime_tools)
         supervisor_graph = self.supervisor_factory(runtime_model, researcher_graph)
+        control_store = RunControlStore(run.output_paths["control"])
 
         def research_brief(state: dict[str, Any]) -> dict[str, Any]:
             self._event(trace, run, "llm", "research_brief_started", "正在调用 LLM 生成研究计划。")
@@ -210,7 +258,7 @@ class EvidenceGraphPipeline:
             build_eval=build_eval,
             write_artifacts=write_artifacts,
             trace_event=lambda *_args, **_kwargs: None,
-            check_control=lambda _state: None,
+            check_control=lambda _state: control_store.read(),
         )
 
     def _runtime_model_for_graph(self) -> Any:
@@ -235,11 +283,16 @@ class EvidenceGraphPipeline:
         return _OfflineRuntimeModel()
 
     @staticmethod
-    def _with_research_units_path(run: ResearchRun) -> ResearchRun:
-        if "research_units" in run.output_paths:
+    def _with_runtime_paths(run: ResearchRun) -> ResearchRun:
+        if all(
+            name in run.output_paths for name in ("checkpoint", "control", "research_units")
+        ):
             return run
         output_paths = dict(run.output_paths)
-        output_paths["research_units"] = str(Path(output_paths["state"]).parent / "research_units.json")
+        run_dir = Path(output_paths["state"]).parent
+        output_paths.setdefault("checkpoint", str(run_dir / "checkpoint.sqlite"))
+        output_paths.setdefault("control", str(run_dir / "control.json"))
+        output_paths.setdefault("research_units", str(run_dir / "research_units.json"))
         return run.model_copy(update={"output_paths": output_paths})
 
     def _research_brief(self, query: str) -> dict[str, Any]:

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
+from evidencegraph_dr.runtime.control import RunControl
 from evidencegraph_dr.runtime.state import ResearchGraphState
 
 
@@ -25,7 +29,7 @@ class RuntimeDependencies:
     build_eval: Stage
     write_artifacts: Stage
     trace_event: Callable[..., None]
-    check_control: Callable[[ResearchGraphState], None]
+    check_control: Callable[[ResearchGraphState], RunControl | None]
 
 
 NODES = [
@@ -64,11 +68,9 @@ def build_research_graph(
     research_supervisor = supervisor_graph or dependencies.supervisor_graph
 
     def run_stage(stage: Stage, state: ResearchGraphState) -> dict[str, Any]:
-        dependencies.check_control(state)
         return stage(state) or {}
 
     def initialize_run(state: ResearchGraphState) -> dict[str, Any]:
-        dependencies.check_control(state)
         dependencies.trace_event(state, "run_initialized")
         return {"status": "running"}
 
@@ -76,16 +78,22 @@ def build_research_graph(
         return run_stage(dependencies.research_brief, state)
 
     def run_supervisor(state: ResearchGraphState) -> dict[str, Any]:
-        dependencies.check_control(state)
-        if hasattr(research_supervisor, "invoke"):
+        if hasattr(research_supervisor, "ainvoke"):
+            ainvoke = research_supervisor.ainvoke
+            if "config" in inspect.signature(ainvoke).parameters:
+                # The async subgraph must not inherit the main graph's synchronous saver.
+                result = asyncio.run(
+                    ainvoke(
+                        state,
+                        config={"configurable": {"__pregel_checkpointer": None}},
+                    )
+                )
+            else:
+                result = asyncio.run(ainvoke(state))
+        elif hasattr(research_supervisor, "invoke"):
             result = research_supervisor.invoke(state)
         else:
             result = research_supervisor(state)
-        return result or {}
-
-    async def run_async_supervisor(state: ResearchGraphState) -> dict[str, Any]:
-        dependencies.check_control(state)
-        result = await research_supervisor.ainvoke(state)
         return result or {}
 
     def prepare_evidence(state: ResearchGraphState) -> dict[str, Any]:
@@ -107,27 +115,29 @@ def build_research_graph(
     def cancelled(_: ResearchGraphState) -> dict[str, Any]:
         return {"status": "cancelled"}
 
+    def controlled(node: Stage, next_node: str):
+        def run(state: ResearchGraphState) -> Command:
+            control = dependencies.check_control(state)
+            if control and control.cancel_requested:
+                return Command(goto="cancelled")
+            if control and control.pause_requested:
+                interrupt({"reason": "pause_requested", "run_id": state["run_id"]})
+            return Command(update=node(state) or {}, goto=next_node)
+
+        return run
+
     builder = StateGraph(ResearchGraphState)
-    builder.add_node("initialize_run", initialize_run)
-    builder.add_node("write_research_brief", write_research_brief)
+    builder.add_node("initialize_run", controlled(initialize_run, "write_research_brief"))
     builder.add_node(
-        "research_supervisor",
-        run_async_supervisor if hasattr(research_supervisor, "ainvoke") else run_supervisor,
+        "write_research_brief", controlled(write_research_brief, "research_supervisor")
     )
-    builder.add_node("prepare_evidence", prepare_evidence)
-    builder.add_node("build_claim_graph", build_claim_graph)
-    builder.add_node("generate_report", generate_report)
-    builder.add_node("evaluate", evaluate)
-    builder.add_node("finalize_run", finalize_run)
+    builder.add_node("research_supervisor", controlled(run_supervisor, "prepare_evidence"))
+    builder.add_node("prepare_evidence", controlled(prepare_evidence, "build_claim_graph"))
+    builder.add_node("build_claim_graph", controlled(build_claim_graph, "generate_report"))
+    builder.add_node("generate_report", controlled(generate_report, "evaluate"))
+    builder.add_node("evaluate", controlled(evaluate, "finalize_run"))
+    builder.add_node("finalize_run", controlled(finalize_run, END))
     builder.add_node("cancelled", cancelled)
     builder.add_edge(START, "initialize_run")
-    builder.add_edge("initialize_run", "write_research_brief")
-    builder.add_edge("write_research_brief", "research_supervisor")
-    builder.add_edge("research_supervisor", "prepare_evidence")
-    builder.add_edge("prepare_evidence", "build_claim_graph")
-    builder.add_edge("build_claim_graph", "generate_report")
-    builder.add_edge("generate_report", "evaluate")
-    builder.add_edge("evaluate", "finalize_run")
-    builder.add_edge("finalize_run", END)
     builder.add_edge("cancelled", END)
     return builder.compile(checkpointer=checkpointer)

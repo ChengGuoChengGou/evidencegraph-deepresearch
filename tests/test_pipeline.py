@@ -1,8 +1,11 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import evidencegraph_dr.pipeline as pipeline_module
+import pytest
 from evidencegraph_dr.pipeline import EvidenceGraphPipeline
+from evidencegraph_dr.runtime.control import RunControlStore
 from evidencegraph_dr.runtime.state import ResearchUnit
 from evidencegraph_dr.runtime.tools import RuntimeTools
 from evidencegraph_dr.web_extract import PageReadResult
@@ -473,3 +476,71 @@ def test_explicit_complete_only_openai_llm_ignores_host_runtime_credentials(tmp_
 
     assert type(runtime).__name__ == "_OfflineRuntimeModel"
     assert build_calls == []
+
+
+def test_pipeline_pauses_and_resumes_from_sqlite_checkpoint(tmp_path):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("pause and resume", retriever="demo", max_sources=1)
+    RunControlStore(run.output_paths["control"]).request_pause()
+
+    paused = pipeline.run_existing(run)
+
+    assert paused.status == "paused"
+    assert Path(paused.output_paths["checkpoint"]).exists()
+    assert not Path(paused.output_paths["report"]).exists()
+
+    resumed = pipeline.resume_existing(run.run_id)
+
+    assert resumed.status == "completed"
+    assert RunControlStore(resumed.output_paths["control"]).read().pause_requested is False
+    assert Path(resumed.output_paths["report"]).exists()
+
+
+def test_pipeline_cancel_command_finishes_without_report(tmp_path):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("cancel", retriever="demo", max_sources=1)
+    RunControlStore(run.output_paths["control"]).request_cancel()
+
+    cancelled = pipeline.run_existing(run)
+
+    assert cancelled.status == "cancelled"
+    assert not Path(cancelled.output_paths["report"]).exists()
+
+
+def test_pipeline_resumes_failed_node_without_repeating_completed_nodes(tmp_path):
+    class FailsOncePipeline(EvidenceGraphPipeline):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.call_counts = {"brief": 0, "evidence": 0}
+
+        def _runtime_dependencies(self, run, trace, workflow_holder):
+            dependencies = super()._runtime_dependencies(run, trace, workflow_holder)
+            research_brief = dependencies.research_brief
+            build_evidence = dependencies.build_evidence
+
+            def counted_brief(state):
+                self.call_counts["brief"] += 1
+                return research_brief(state)
+
+            def fails_once(state):
+                self.call_counts["evidence"] += 1
+                if self.call_counts["evidence"] == 1:
+                    raise RuntimeError("fail evidence once")
+                return build_evidence(state)
+
+            return replace(
+                dependencies,
+                research_brief=counted_brief,
+                build_evidence=fails_once,
+            )
+
+    pipeline = FailsOncePipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("failure resume", retriever="demo", max_sources=1)
+
+    with pytest.raises(RuntimeError, match="fail evidence once"):
+        pipeline.run_existing(run)
+
+    resumed = pipeline.resume_existing(run.run_id)
+
+    assert resumed.status == "completed"
+    assert pipeline.call_counts == {"brief": 1, "evidence": 2}
