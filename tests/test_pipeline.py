@@ -403,3 +403,51 @@ def test_pipeline_injects_researcher_and_async_supervisor_through_main_graph(tmp
     }
     research_units = json.loads(Path(run.output_paths["research_units"]).read_text(encoding="utf-8"))
     assert research_units[0]["unit_id"] == "unit-real"
+
+
+def test_runtime_model_priority_respects_disable_llm_and_existing_llm(tmp_path, monkeypatch):
+    remote_model = object()
+    built_models = []
+    monkeypatch.setenv("OPENAI_API_KEY", "host-key")
+    monkeypatch.setenv("OPENAI_MODEL", "host-model")
+    monkeypatch.setattr(
+        pipeline_module,
+        "build_chat_model",
+        lambda settings: built_models.append(settings) or remote_model,
+    )
+
+    explicit_model = object()
+    assert EvidenceGraphPipeline(
+        runs_dir=tmp_path,
+        runtime_model=explicit_model,
+        disable_llm=True,
+    )._runtime_model_for_graph() is explicit_model
+
+    disabled_runtime = EvidenceGraphPipeline(
+        runs_dir=tmp_path,
+        disable_llm=True,
+    )._runtime_model_for_graph()
+    assert type(disabled_runtime).__name__ == "_OfflineRuntimeModel"
+
+    class ToolCallingLLM:
+        def bind_tools(self, schemas):
+            return self
+
+        async def ainvoke(self, messages):
+            return None
+
+    tool_calling_llm = ToolCallingLLM()
+    assert EvidenceGraphPipeline(
+        runs_dir=tmp_path,
+        llm=tool_calling_llm,
+    )._runtime_model_for_graph() is tool_calling_llm
+
+    legacy_llm = FakeResearchLLM()
+    legacy_runtime = EvidenceGraphPipeline(
+        runs_dir=tmp_path,
+        llm=legacy_llm,
+    )._runtime_model_for_graph()
+    assert type(legacy_runtime).__name__ == "_OfflineRuntimeModel"
+
+    assert EvidenceGraphPipeline(runs_dir=tmp_path)._runtime_model_for_graph() is remote_model
+    assert len(built_models) == 1

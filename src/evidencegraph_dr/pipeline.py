@@ -216,6 +216,15 @@ class EvidenceGraphPipeline:
         if self.runtime_model is not None:
             return self.runtime_model
 
+        if self.disable_llm:
+            return _OfflineRuntimeModel()
+
+        if _supports_runtime_model(self.llm):
+            return self.llm
+
+        if not isinstance(self.llm, OpenAICompatibleLLM):
+            return _OfflineRuntimeModel()
+
         settings = ModelSettings.from_env()
         if settings.api_key and settings.model:
             return build_chat_model(settings)
@@ -710,3 +719,9 @@ def _runtime_topic(messages: list[Any]) -> str:
         if content.startswith("Research the assigned topic") and "Topic: " in content:
             return content.rsplit("Topic: ", 1)[1]
     return "offline research"
+
+
+def _supports_runtime_model(candidate: Any) -> bool:
+    return callable(getattr(candidate, "bind_tools", None)) and callable(
+        getattr(candidate, "ainvoke", None)
+    )
