@@ -8,11 +8,12 @@ from evidencegraph_dr.eval import basic_metrics, build_eval_result
 from evidencegraph_dr.llm import OpenAICompatibleLLM, ResearchLLM, parse_json_object
 from evidencegraph_dr.models import EvidenceCard, ResearchRun, TraceEvent, create_run, utc_now
 from evidencegraph_dr.retriever import retrieve_sources
+from evidencegraph_dr.runtime.graph import RuntimeDependencies, build_research_graph
 from evidencegraph_dr.source_identity import content_hash, merge_sources
 from evidencegraph_dr.source_quality import annotate_sources, score_sources, select_sources
 from evidencegraph_dr.storage import RunStore, TraceWriter, write_json
 from evidencegraph_dr.web_extract import PageReadResult, read_page
-from evidencegraph_dr.workflow import build_workflow, describe_workflow
+from evidencegraph_dr.workflow import describe_workflow
 
 
 class EvidenceGraphPipeline:
@@ -47,101 +48,127 @@ class EvidenceGraphPipeline:
         return self.store.save(run)
 
     def run_existing(self, run: ResearchRun) -> ResearchRun:
+        """Run the existing public pipeline API through the main LangGraph."""
+        run = self._with_research_units_path(run)
+        self.store.save(run)
         trace = TraceWriter(run.output_paths["trace"])
         self._event(trace, run, "run", "run_started", "研究任务已创建。", {"query": run.query, "retriever": run.retriever})
         run = self.store.update_status(run, "running")
-        query = run.query
-        retriever = run.retriever
-        max_sources = run.max_sources
 
         try:
-            workflow = describe_workflow(build_workflow(), self.project_root)
+            workflow_holder: dict[str, dict[str, Any]] = {}
+            dependencies = self._runtime_dependencies(run, trace, workflow_holder)
+            graph = build_research_graph(dependencies, dependencies.supervisor_graph)
+            workflow = describe_workflow(graph, self.project_root)
+            workflow_holder["value"] = workflow
             self._event(trace, run, "workflow", "langgraph_compiled", "已编译 Open Deep Research 风格 LangGraph 状态流。")
-
-            self._event(trace, run, "llm", "research_brief_started", "正在调用 LLM 生成研究计划。")
-            research_brief = self._research_brief(query)
-            self._event(trace, run, "plan", "research_brief_written", "已生成研究计划。", {"search_queries": research_brief.get("search_queries", [])})
-
-            candidate_sources = self._retrieve_candidates(query, research_brief, retriever, max_sources)
-            self._event(
-                trace,
-                run,
-                "retrieve",
-                "sources_retrieved",
-                f"已基于多个 query 检索到 {len(candidate_sources)} 条候选来源。",
-                {"candidate_count": len(candidate_sources), "urls": [source["url"] for source in candidate_sources]},
-            )
-            sources, source_quality = select_sources(candidate_sources, max_sources=max_sources)
-            selection_metadata = {
-                key: source_quality[key]
-                for key in ("discarded_sources", "deduplicated_count", "candidate_count", "selected_count", "min_score")
-            }
-            sources = annotate_sources(self._enrich_sources(sources))
-            source_quality = score_sources(sources)
-            source_quality.update(selection_metadata)
-            self._event(
-                trace,
-                run,
-                "retrieve",
-                "source_quality_scored",
-                f"已完成来源质量门控，选择 {len(sources)} 条，去重 {source_quality['deduplicated_count']} 条，低质量剔除 {len(source_quality['discarded_sources'])} 条。",
+            state = graph.invoke(
                 {
-                    "avg_source_quality": source_quality["avg_source_quality"],
-                    "selected_count": len(sources),
-                    "deduplicated_count": source_quality["deduplicated_count"],
-                    "discarded_count": len(source_quality["discarded_sources"]),
-                },
+                    "run_id": run.run_id,
+                    "query": run.query,
+                    "retriever": run.retriever,
+                    "max_sources": run.max_sources,
+                    "status": run.status,
+                }
             )
-
-            compressed_context = self._compress_context(sources)
-            self._event(trace, run, "compress", "context_compressed", "已压缩网页正文和搜索摘要。")
-
-            self._event(trace, run, "llm", "evidence_cards_started", "正在调用 LLM 抽取证据卡片。")
-            evidence = self._evidence_cards(query, sources)
-            self._event(trace, run, "evidence", "evidence_cards_written", f"已抽取 {len(evidence)} 张证据卡片。", {"evidence_count": len(evidence)})
-            claim_graph = self._claim_graph(query, evidence)
-            self._event(trace, run, "evidence", "claim_graph_built", "已构建 Claim Graph。", {"node_count": len(claim_graph["nodes"]), "edge_count": len(claim_graph["edges"])})
-            preliminary_eval = basic_metrics(evidence, claim_graph, sources)
-            reuse_map = self._reuse_map(workflow)
-            self._event(trace, run, "llm", "report_started", "正在调用 LLM 生成标准 Deep Research 报告。")
-            report = self._report(query, research_brief, sources, evidence, claim_graph, preliminary_eval)
-            self._event(trace, run, "report", "final_report_written", "已生成带引用的最终研究报告。")
-            self._event(trace, run, "llm", "judge_started", "正在调用 LLM-as-Judge 评估报告。")
-            judge_eval = self._judge_report(query, report, evidence, sources)
-            self._event(trace, run, "eval", "judge_eval_written", "已完成 LLM-as-Judge 测评。", {"llm_calls": self.llm_calls})
-            eval_result = build_eval_result(
-                query=query,
-                retriever=retriever,
-                research_brief=research_brief,
-                sources=sources,
-                evidence=evidence,
-                claim_graph=claim_graph,
-                report=report,
-                llm_calls=self.llm_calls,
-                judge_eval=judge_eval,
-            )
-            self._event(trace, run, "llm", "storm_report_started", "正在调用 LLM 生成 STORM-style 结构化章节报告。")
-            storm_report = self._storm_report(query, research_brief, sources, evidence, eval_result)
-
-            write_json(run.output_paths["workflow"], workflow)
-            write_json(run.output_paths["research_brief"], research_brief)
-            write_json(run.output_paths["sources"], sources)
-            write_json(run.output_paths["compressed_context"], compressed_context)
-            write_json(run.output_paths["evidence_cards"], [card.model_dump() for card in evidence])
-            write_json(run.output_paths["claim_graph"], claim_graph)
-            write_json(run.output_paths["eval"], eval_result)
-            write_json(run.output_paths["reuse_map"], reuse_map)
-            Path(run.output_paths["report"]).write_text(report, encoding="utf-8")
-            Path(run.output_paths["storm_report"]).write_text(storm_report, encoding="utf-8")
-
             self._event(trace, run, "report", "storm_report_written", "已生成 STORM-style 结构化章节报告。")
-            run = self.store.update_status(run, "completed")
+            run = self.store.update_status(run, state["status"])
             self._event(trace, run, "run", "run_completed", "研究任务已完成。", {"llm_calls": self.llm_calls})
             return run
         except Exception as exc:
             self._event(trace, run, "run", "run_failed", str(exc))
             self.store.update_status(run, "failed")
             raise
+
+    def _runtime_dependencies(
+        self,
+        run: ResearchRun,
+        trace: TraceWriter,
+        workflow_holder: dict[str, dict[str, Any]],
+    ) -> RuntimeDependencies:
+        def research_brief(state: dict[str, Any]) -> dict[str, Any]:
+            self._event(trace, run, "llm", "research_brief_started", "正在调用 LLM 生成研究计划。")
+            brief = self._research_brief(state["query"])
+            self._event(trace, run, "plan", "research_brief_written", "已生成研究计划。", {"search_queries": brief.get("search_queries", [])})
+            return {"research_brief": brief}
+
+        def research_supervisor(state: dict[str, Any]) -> dict[str, Any]:
+            candidates = self._retrieve_candidates(state["query"], state["research_brief"], state["retriever"], state["max_sources"])
+            self._event(trace, run, "retrieve", "sources_retrieved", f"已基于多个 query 检索到 {len(candidates)} 条候选来源。", {"candidate_count": len(candidates), "urls": [source["url"] for source in candidates]})
+            sources, source_quality = select_sources(candidates, max_sources=state["max_sources"])
+            selection_metadata = {key: source_quality[key] for key in ("discarded_sources", "deduplicated_count", "candidate_count", "selected_count", "min_score")}
+            sources = annotate_sources(self._enrich_sources(sources))
+            source_quality = score_sources(sources)
+            source_quality.update(selection_metadata)
+            self._event(trace, run, "retrieve", "source_quality_scored", f"已完成来源质量门控，选择 {len(sources)} 条，去重 {source_quality['deduplicated_count']} 条，低质量剔除 {len(source_quality['discarded_sources'])} 条。", {"avg_source_quality": source_quality["avg_source_quality"], "selected_count": len(sources), "deduplicated_count": source_quality["deduplicated_count"], "discarded_count": len(source_quality["discarded_sources"])})
+            compressed_context = self._compress_context(sources)
+            self._event(trace, run, "compress", "context_compressed", "已压缩网页正文和搜索摘要。")
+            return {"sources": sources, "compressed_context": compressed_context, "research_units": []}
+
+        def build_evidence(state: dict[str, Any]) -> dict[str, Any]:
+            self._event(trace, run, "llm", "evidence_cards_started", "正在调用 LLM 抽取证据卡片。")
+            evidence = self._evidence_cards(state["query"], state.get("sources", []))
+            self._event(trace, run, "evidence", "evidence_cards_written", f"已抽取 {len(evidence)} 张证据卡片。", {"evidence_count": len(evidence)})
+            return {"evidence_cards": [card.model_dump() for card in evidence]}
+
+        def build_claim_graph(state: dict[str, Any]) -> dict[str, Any]:
+            evidence = [EvidenceCard.model_validate(card) for card in state.get("evidence_cards", [])]
+            claim_graph = self._claim_graph(state["query"], evidence)
+            self._event(trace, run, "evidence", "claim_graph_built", "已构建 Claim Graph。", {"node_count": len(claim_graph["nodes"]), "edge_count": len(claim_graph["edges"])})
+            return {"claim_graph": claim_graph}
+
+        def build_report(state: dict[str, Any]) -> dict[str, Any]:
+            evidence = [EvidenceCard.model_validate(card) for card in state.get("evidence_cards", [])]
+            self._event(trace, run, "llm", "report_started", "正在调用 LLM 生成标准 Deep Research 报告。")
+            preliminary_eval = basic_metrics(evidence, state["claim_graph"], state.get("sources", []))
+            report = self._report(state["query"], state["research_brief"], state.get("sources", []), evidence, state["claim_graph"], preliminary_eval)
+            self._event(trace, run, "report", "final_report_written", "已生成带引用的最终研究报告。")
+            return {"report": report}
+
+        def build_eval(state: dict[str, Any]) -> dict[str, Any]:
+            evidence = [EvidenceCard.model_validate(card) for card in state.get("evidence_cards", [])]
+            self._event(trace, run, "llm", "judge_started", "正在调用 LLM-as-Judge 评估报告。")
+            judge_eval = self._judge_report(state["query"], state["report"], evidence, state.get("sources", []))
+            eval_result = build_eval_result(query=state["query"], retriever=state["retriever"], research_brief=state["research_brief"], sources=state.get("sources", []), evidence=evidence, claim_graph=state["claim_graph"], report=state["report"], llm_calls=self.llm_calls, judge_eval=judge_eval)
+            self._event(trace, run, "eval", "judge_eval_written", "已完成 LLM-as-Judge 测评。", {"llm_calls": self.llm_calls})
+            self._event(trace, run, "llm", "storm_report_started", "正在调用 LLM 生成 STORM-style 结构化章节报告。")
+            return {"eval_result": eval_result}
+
+        def write_artifacts(state: dict[str, Any]) -> dict[str, Any]:
+            write_json(run.output_paths["workflow"], workflow_holder["value"])
+            write_json(run.output_paths["research_brief"], state["research_brief"])
+            write_json(run.output_paths["sources"], state.get("sources", []))
+            write_json(run.output_paths["compressed_context"], self._compress_context(state.get("sources", [])))
+            write_json(run.output_paths["evidence_cards"], state.get("evidence_cards", []))
+            write_json(run.output_paths["claim_graph"], state["claim_graph"])
+            write_json(run.output_paths["eval"], state["eval_result"])
+            write_json(run.output_paths["reuse_map"], self._reuse_map(workflow_holder["value"]))
+            write_json(run.output_paths["research_units"], [unit.model_dump() if hasattr(unit, "model_dump") else unit for unit in state.get("research_units", [])])
+            Path(run.output_paths["report"]).write_text(state["report"], encoding="utf-8")
+            evidence = [EvidenceCard.model_validate(card) for card in state.get("evidence_cards", [])]
+            storm_report = self._storm_report(state["query"], state["research_brief"], state.get("sources", []), evidence, state["eval_result"])
+            Path(run.output_paths["storm_report"]).write_text(storm_report, encoding="utf-8")
+            return {}
+
+        return RuntimeDependencies(
+            research_brief=research_brief,
+            supervisor_graph=research_supervisor,
+            build_evidence=build_evidence,
+            build_claim_graph=build_claim_graph,
+            build_report=build_report,
+            build_eval=build_eval,
+            write_artifacts=write_artifacts,
+            trace_event=lambda *_args, **_kwargs: None,
+            check_control=lambda _state: None,
+        )
+
+    @staticmethod
+    def _with_research_units_path(run: ResearchRun) -> ResearchRun:
+        if "research_units" in run.output_paths:
+            return run
+        output_paths = dict(run.output_paths)
+        output_paths["research_units"] = str(Path(output_paths["state"]).parent / "research_units.json")
+        return run.model_copy(update={"output_paths": output_paths})
 
     def _research_brief(self, query: str) -> dict[str, Any]:
         if self._can_use_llm():

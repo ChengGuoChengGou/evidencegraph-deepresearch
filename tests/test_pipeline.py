@@ -143,6 +143,7 @@ def test_pipeline_generates_evidencegraph_artifacts(tmp_path, monkeypatch):
         "workflow",
         "sources",
         "research_brief",
+        "compressed_context",
         "evidence_cards",
         "claim_graph",
         "eval",
@@ -150,6 +151,7 @@ def test_pipeline_generates_evidencegraph_artifacts(tmp_path, monkeypatch):
         "report",
         "storm_report",
         "reuse_map",
+        "research_units",
     ]:
         assert Path(run.output_paths[name]).exists()
 

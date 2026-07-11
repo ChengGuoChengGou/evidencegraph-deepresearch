@@ -1,56 +1,20 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any
 
-from langgraph.graph import END, START, StateGraph
-
-
-class EvidenceGraphState(TypedDict, total=False):
-    query: str
-    clarified: bool
-    brief_written: bool
-    sources_ready: bool
-    context_compressed: bool
-    evidence_ready: bool
-    claim_graph_ready: bool
-    report_ready: bool
-    eval_ready: bool
+from evidencegraph_dr.runtime.graph import EDGES, NODES, RuntimeDependencies, build_research_graph
 
 
-NODES = [
-    "clarify_question",
-    "write_research_brief",
-    "retrieve_sources",
-    "compress_context",
-    "build_evidence_cards",
-    "build_claim_graph",
-    "final_report_generation",
-    "evaluate",
-]
+def build_workflow(
+    dependencies: RuntimeDependencies | None = None,
+    supervisor_graph: Any | None = None,
+    checkpointer: Any = None,
+) -> Any:
+    """Backward-compatible entry point for the executable research graph."""
 
-
-def build_workflow() -> Any:
-    builder = StateGraph(EvidenceGraphState)
-    builder.add_node("clarify_question", _mark("clarified"))
-    builder.add_node("write_research_brief", _mark("brief_written"))
-    builder.add_node("retrieve_sources", _mark("sources_ready"))
-    builder.add_node("compress_context", _mark("context_compressed"))
-    builder.add_node("build_evidence_cards", _mark("evidence_ready"))
-    builder.add_node("build_claim_graph", _mark("claim_graph_ready"))
-    builder.add_node("final_report_generation", _mark("report_ready"))
-    builder.add_node("evaluate", _mark("eval_ready"))
-
-    builder.add_edge(START, "clarify_question")
-    builder.add_edge("clarify_question", "write_research_brief")
-    builder.add_edge("write_research_brief", "retrieve_sources")
-    builder.add_edge("retrieve_sources", "compress_context")
-    builder.add_edge("compress_context", "build_evidence_cards")
-    builder.add_edge("build_evidence_cards", "build_claim_graph")
-    builder.add_edge("build_claim_graph", "final_report_generation")
-    builder.add_edge("final_report_generation", "evaluate")
-    builder.add_edge("evaluate", END)
-    return builder.compile()
+    dependencies = dependencies or _empty_dependencies()
+    return build_research_graph(dependencies, supervisor_graph or dependencies.supervisor_graph, checkpointer)
 
 
 def describe_workflow(graph: Any, project_root: Path | None = None) -> dict[str, Any]:
@@ -61,17 +25,7 @@ def describe_workflow(graph: Any, project_root: Path | None = None) -> dict[str,
         "donor": "langchain-ai/open_deep_research",
         "compiled_graph_class": type(graph).__name__,
         "nodes": NODES,
-        "edges": [
-            ["__start__", "clarify_question"],
-            ["clarify_question", "write_research_brief"],
-            ["write_research_brief", "retrieve_sources"],
-            ["retrieve_sources", "compress_context"],
-            ["compress_context", "build_evidence_cards"],
-            ["build_evidence_cards", "build_claim_graph"],
-            ["build_claim_graph", "final_report_generation"],
-            ["final_report_generation", "evaluate"],
-            ["evaluate", "__end__"],
-        ],
+        "edges": EDGES,
         "copied_source_files": [
             str(donor_base / "deep_researcher.py"),
             str(donor_base / "state.py"),
@@ -81,8 +35,18 @@ def describe_workflow(graph: Any, project_root: Path | None = None) -> dict[str,
     }
 
 
-def _mark(key: str):
-    def node(state: EvidenceGraphState) -> EvidenceGraphState:
-        return {**state, key: True}
+def _empty_dependencies() -> RuntimeDependencies:
+    def no_op(_: dict[str, Any]) -> dict[str, Any]:
+        return {}
 
-    return node
+    return RuntimeDependencies(
+        research_brief=no_op,
+        supervisor_graph=no_op,
+        build_evidence=no_op,
+        build_claim_graph=no_op,
+        build_report=no_op,
+        build_eval=no_op,
+        write_artifacts=no_op,
+        trace_event=lambda *_args, **_kwargs: None,
+        check_control=lambda _state: None,
+    )

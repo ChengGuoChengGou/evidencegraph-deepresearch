@@ -12,20 +12,23 @@ def test_runtime_dependencies_are_declared_and_locked():
         assert dependency in lockfile
 
 
-def test_workflow_compiles_open_deep_research_style_graph():
+def test_workflow_describes_main_research_graph():
     graph = build_workflow()
     description = describe_workflow(graph)
 
     assert description["framework"] == "langgraph"
     assert description["donor"] == "langchain-ai/open_deep_research"
     assert description["nodes"] == [
-        "clarify_question",
+        "initialize_run",
         "write_research_brief",
-        "retrieve_sources",
-        "compress_context",
-        "build_evidence_cards",
+        "research_supervisor",
+        "prepare_evidence",
         "build_claim_graph",
-        "final_report_generation",
+        "generate_report",
         "evaluate",
+        "finalize_run",
+        "cancelled",
     ]
+    assert ["__start__", "initialize_run"] in description["edges"]
+    assert ["finalize_run", "__end__"] in description["edges"]
     assert description["compiled_graph_class"]
