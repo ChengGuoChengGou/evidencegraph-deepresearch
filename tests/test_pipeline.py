@@ -3,6 +3,8 @@ from pathlib import Path
 
 import evidencegraph_dr.pipeline as pipeline_module
 from evidencegraph_dr.pipeline import EvidenceGraphPipeline
+from evidencegraph_dr.runtime.state import ResearchUnit
+from evidencegraph_dr.runtime.tools import RuntimeTools
 from evidencegraph_dr.web_extract import PageReadResult
 
 
@@ -328,3 +330,76 @@ def test_demo_pipeline_keeps_default_execution_offline(tmp_path, monkeypatch):
     sources = json.loads(Path(run.output_paths["sources"]).read_text(encoding="utf-8"))
     assert calls == []
     assert sources[0]["extraction_method"] == "search_snippet"
+
+
+def test_pipeline_injects_researcher_and_async_supervisor_through_main_graph(tmp_path, monkeypatch):
+    calls = []
+    compressed_context_calls = []
+
+    class AsyncSupervisor:
+        def invoke(self, state):
+            raise AssertionError("the synchronous supervisor path must not be used")
+
+        async def ainvoke(self, state):
+            calls.append(("supervisor_ainvoke", state["research_brief"]["question"]))
+            return {
+                "research_units": [
+                    ResearchUnit(unit_id="unit-real", topic="offline research", status="completed")
+                ],
+                "sources": [
+                    {
+                        "source_id": "src-runtime-001",
+                        "title": "Runtime source",
+                        "url": "https://example.test/runtime",
+                        "snippet": "Research evidence from the runtime graph.",
+                        "retriever": "demo",
+                        "research_unit_ids": ["unit-real"],
+                    }
+                ],
+            }
+
+    researcher_graph = object()
+
+    def fake_researcher_builder(model, tools):
+        calls.append(("researcher_builder", model, tools))
+        return researcher_graph
+
+    def fake_supervisor_builder(model, received_researcher_graph):
+        calls.append(("supervisor_builder", model, received_researcher_graph))
+        return AsyncSupervisor()
+
+    monkeypatch.setattr(pipeline_module, "build_researcher_graph", fake_researcher_builder)
+    monkeypatch.setattr(pipeline_module, "build_supervisor_graph", fake_supervisor_builder)
+
+    runtime_model = object()
+    runtime_tools = RuntimeTools(
+        retrieve=lambda query, retriever, max_sources: [],
+        page_reader=lambda url: PageReadResult("Runtime body", "direct_html", "2026-07-12T00:00:00+00:00"),
+        retriever="demo",
+    )
+    pipeline = EvidenceGraphPipeline(
+        runs_dir=tmp_path,
+        disable_llm=True,
+        runtime_model=runtime_model,
+        runtime_tools=runtime_tools,
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "_compress_context",
+        lambda sources: compressed_context_calls.append(sources) or {"from": "graph-state"},
+    )
+
+    run = pipeline.run("runtime facade", retriever="demo", max_sources=1)
+
+    assert run.status == "completed"
+    assert calls == [
+        ("researcher_builder", runtime_model, runtime_tools),
+        ("supervisor_builder", runtime_model, researcher_graph),
+        ("supervisor_ainvoke", "runtime facade"),
+    ]
+    assert len(compressed_context_calls) == 1
+    assert json.loads(Path(run.output_paths["compressed_context"]).read_text(encoding="utf-8")) == {
+        "from": "graph-state"
+    }
+    research_units = json.loads(Path(run.output_paths["research_units"]).read_text(encoding="utf-8"))
+    assert research_units[0]["unit_id"] == "unit-real"

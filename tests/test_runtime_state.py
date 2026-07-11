@@ -83,6 +83,25 @@ def test_merge_source_updates_preserves_research_unit_provenance():
     assert merged[0]["research_unit_ids"] == ["unit-1", "unit-2"]
 
 
+def test_merge_source_updates_keeps_later_enriched_source_fields():
+    merged = merge_source_updates(
+        [{"url": "https://example.com/a", "title": "Report", "snippet": "Summary"}],
+        [
+            {
+                "url": "https://example.com/a",
+                "title": "Report",
+                "snippet": "Summary",
+                "content": "Full extracted content",
+                "content_hash": "hash-1",
+                "extraction_method": "direct_html",
+            }
+        ],
+    )
+
+    assert merged[0]["content_hash"] == "hash-1"
+    assert merged[0]["extraction_method"] == "direct_html"
+
+
 def test_merge_source_updates_preserves_url_less_research_unit_provenance():
     merged = merge_source_updates(
         [

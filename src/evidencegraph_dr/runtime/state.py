@@ -33,6 +33,8 @@ class ResearchGraphState(TypedDict, total=False):
     supervisor_messages: Annotated[list[BaseMessage], add_messages]
     research_units: Annotated[list[ResearchUnit], merge_research_units]
     sources: Annotated[list[dict[str, Any]], merge_source_updates]
+    prepared_sources: list[dict[str, Any]]
+    compressed_context: dict[str, Any]
     raw_notes: Annotated[list[str], operator.add]
     compressed_notes: Annotated[list[str], operator.add]
     evidence_cards: list[dict[str, Any]]
@@ -81,6 +83,7 @@ def merge_source_updates(
     prepared_sources = [_source_for_merge(source) for source in sources]
     merged = merge_sources(prepared_sources)
     research_unit_ids_by_identity: dict[str, list[str]] = {}
+    enrichment_by_identity: dict[str, dict[str, Any]] = {}
 
     for source, prepared_source in zip(sources, prepared_sources, strict=True):
         identity = _source_merge_identity(prepared_source)
@@ -88,12 +91,20 @@ def merge_source_updates(
         for unit_id in source.get("research_unit_ids", []):
             if unit_id not in research_unit_ids:
                 research_unit_ids.append(unit_id)
+        enrichment_by_identity.setdefault(identity, {}).update(
+            {
+                field: source[field]
+                for field in ("content_hash", "extraction_method", "fetched_at", "quality")
+                if field in source
+            }
+        )
 
     for source in merged:
         identity = source["canonical_url"] or source["source_id"]
         research_unit_ids = research_unit_ids_by_identity.get(identity)
         if research_unit_ids:
             source["research_unit_ids"] = research_unit_ids
+        source.update(enrichment_by_identity.get(identity, {}))
 
     return merged
 
