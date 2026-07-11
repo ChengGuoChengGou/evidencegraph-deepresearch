@@ -451,3 +451,25 @@ def test_runtime_model_priority_respects_disable_llm_and_existing_llm(tmp_path, 
 
     assert EvidenceGraphPipeline(runs_dir=tmp_path)._runtime_model_for_graph() is remote_model
     assert len(built_models) == 1
+
+
+def test_explicit_complete_only_openai_llm_ignores_host_runtime_credentials(tmp_path, monkeypatch):
+    build_calls = []
+    monkeypatch.setenv("OPENAI_API_KEY", "host-key")
+    monkeypatch.setenv("OPENAI_MODEL", "host-model")
+    monkeypatch.setattr(
+        pipeline_module,
+        "build_chat_model",
+        lambda settings: build_calls.append(settings),
+    )
+
+    runtime = EvidenceGraphPipeline(
+        runs_dir=tmp_path,
+        llm=pipeline_module.OpenAICompatibleLLM(
+            api_key="caller-key",
+            model="caller-model",
+        ),
+    )._runtime_model_for_graph()
+
+    assert type(runtime).__name__ == "_OfflineRuntimeModel"
+    assert build_calls == []

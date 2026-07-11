@@ -43,7 +43,8 @@ class EvidenceGraphPipeline:
         self.runs_dir = runs_dir
         self.project_root = project_root or Path(__file__).resolve().parents[2]
         self.store = RunStore(runs_dir)
-        self.llm = llm or OpenAICompatibleLLM()
+        self._llm_was_explicit = llm is not None
+        self.llm = llm if llm is not None else OpenAICompatibleLLM()
         self.require_llm = require_llm
         self.disable_llm = disable_llm
         self.page_reader_is_default = page_reader is None
@@ -221,6 +222,9 @@ class EvidenceGraphPipeline:
 
         if _supports_runtime_model(self.llm):
             return self.llm
+
+        if self._llm_was_explicit:
+            return _OfflineRuntimeModel()
 
         if not isinstance(self.llm, OpenAICompatibleLLM):
             return _OfflineRuntimeModel()
