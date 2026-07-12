@@ -1,5 +1,6 @@
 import asyncio
 
+import pytest
 from langchain_core.messages import AIMessage
 
 from evidencegraph_dr.runtime.config import ResearchBudget
@@ -123,6 +124,32 @@ def test_supervisor_dispatches_two_research_units_in_parallel():
     assert len(result["compressed_notes"]) == 2
     assert result["budget"].supervisor_iterations == 2
     assert model.bound_tool_names == ["ConductResearch", "ResearchComplete"]
+
+
+def test_supervisor_model_failure_emits_failed_trace_and_reraises():
+    events = []
+
+    class FailingSupervisorModel:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            raise RuntimeError("supervisor offline failure")
+
+    graph = build_supervisor_graph(
+        FailingSupervisorModel(),
+        ProbeResearcherGraph(),
+        trace_event=lambda **event: events.append(event),
+    )
+
+    with pytest.raises(RuntimeError, match="supervisor offline failure"):
+        asyncio.run(graph.ainvoke(supervisor_state()))
+
+    assert [event["event_type"] for event in events] == ["agent_started", "agent_failed"]
+    assert events[-1]["agent_id"] == "supervisor"
+    assert events[-1]["status"] == "failed"
+    assert events[-1]["payload"]["error"] == "supervisor offline failure"
+    assert events[-1]["duration_ms"] >= 0
 
 
 def test_supervisor_deduplicates_same_topic_within_one_response():

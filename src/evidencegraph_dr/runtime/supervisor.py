@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from time import perf_counter
 from typing import Any, Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
@@ -29,7 +31,12 @@ class ResearchComplete(BaseModel):
     """Call this tool to indicate that the research is complete."""
 
 
-def build_supervisor_graph(model: Any, researcher_graph: Any):
+def build_supervisor_graph(
+    model: Any,
+    researcher_graph: Any,
+    *,
+    trace_event: Callable[..., None] = lambda **event: None,
+):
     supervisor_model = model.bind_tools([ConductResearch, ResearchComplete])
 
     async def supervisor(
@@ -39,7 +46,47 @@ def build_supervisor_graph(model: Any, researcher_graph: Any):
         if budget.supervisor_exhausted():
             return Command(goto=END, update={"budget": budget})
 
-        response = await supervisor_model.ainvoke(_supervisor_messages(state))
+        span_id = f"supervisor-{state.get('run_id', '')}"
+        started_at = perf_counter()
+        trace_event(
+            phase="supervisor",
+            event_type="agent_started",
+            message="Supervisor round started",
+            agent_id="supervisor",
+            span_id=span_id,
+            parent_span_id=None,
+            status="running",
+            payload={"iteration": budget.supervisor_iterations + 1},
+        )
+        try:
+            response = await supervisor_model.ainvoke(_supervisor_messages(state))
+        except Exception as exc:
+            trace_event(
+                phase="supervisor",
+                event_type="agent_failed",
+                message="Supervisor round failed",
+                agent_id="supervisor",
+                span_id=span_id,
+                parent_span_id=None,
+                status="failed",
+                duration_ms=max(0, round((perf_counter() - started_at) * 1000)),
+                payload={
+                    "iteration": budget.supervisor_iterations + 1,
+                    "error": str(exc),
+                },
+            )
+            raise
+        trace_event(
+            phase="supervisor",
+            event_type="agent_completed",
+            message="Supervisor round completed",
+            agent_id="supervisor",
+            span_id=span_id,
+            parent_span_id=None,
+            status="completed",
+            duration_ms=max(0, round((perf_counter() - started_at) * 1000)),
+            payload={"iteration": budget.supervisor_iterations + 1},
+        )
         return Command(
             goto="supervisor_tools",
             update={

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -156,8 +157,30 @@ class EvidenceGraphPipeline:
             page_reader=self.page_reader,
             retriever=run.retriever,
         )
-        researcher_graph = self.researcher_factory(runtime_model, runtime_tools)
-        supervisor_graph = self.supervisor_factory(runtime_model, researcher_graph)
+
+        def trace_runtime(**event: Any) -> None:
+            self._event(
+                trace,
+                run,
+                event.pop("phase"),
+                event.pop("event_type"),
+                event.pop("message"),
+                event.pop("payload", {}),
+                **event,
+            )
+
+        researcher_graph = _build_runtime_component(
+            self.researcher_factory,
+            runtime_model,
+            runtime_tools,
+            trace_event=trace_runtime,
+        )
+        supervisor_graph = _build_runtime_component(
+            self.supervisor_factory,
+            runtime_model,
+            researcher_graph,
+            trace_event=trace_runtime,
+        )
         control_store = RunControlStore(run.output_paths["control"])
 
         def research_brief(state: dict[str, Any]) -> dict[str, Any]:
@@ -257,7 +280,14 @@ class EvidenceGraphPipeline:
             build_report=build_report,
             build_eval=build_eval,
             write_artifacts=write_artifacts,
-            trace_event=lambda *_args, **_kwargs: None,
+            trace_event=lambda _state, event_type, **payload: self._event(
+                trace,
+                run,
+                "runtime",
+                event_type,
+                event_type,
+                payload,
+            ),
             check_control=lambda _state: control_store.read(),
         )
 
@@ -637,8 +667,27 @@ class EvidenceGraphPipeline:
         event_type: str,
         message: str,
         payload: dict[str, Any] | None = None,
+        *,
+        agent_id: str | None = None,
+        span_id: str | None = None,
+        parent_span_id: str | None = None,
+        status: str | None = None,
+        duration_ms: int | None = None,
     ) -> None:
-        trace.append(TraceEvent(run_id=run.run_id, phase=phase, event_type=event_type, message=message, payload=payload or {}))
+        trace.append(
+            TraceEvent(
+                run_id=run.run_id,
+                phase=phase,
+                event_type=event_type,
+                message=message,
+                agent_id=agent_id,
+                span_id=span_id,
+                parent_span_id=parent_span_id,
+                status=status,
+                duration_ms=duration_ms,
+                payload=payload or {},
+            )
+        )
 
 
 def _sources_for_prompt(sources: list[dict[str, str]]) -> str:
@@ -782,3 +831,18 @@ def _supports_runtime_model(candidate: Any) -> bool:
     return callable(getattr(candidate, "bind_tools", None)) and callable(
         getattr(candidate, "ainvoke", None)
     )
+
+
+def _build_runtime_component(
+    factory: Callable[..., Any],
+    *args: Any,
+    trace_event: Callable[..., None],
+) -> Any:
+    parameters = inspect.signature(factory).parameters.values()
+    supports_trace = any(
+        parameter.name == "trace_event" or parameter.kind == inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    )
+    if supports_trace:
+        return factory(*args, trace_event=trace_event)
+    return factory(*args)

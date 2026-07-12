@@ -1,9 +1,14 @@
 from pathlib import Path
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi.testclient import TestClient
 
 import evidencegraph_dr.api as api_module
 from evidencegraph_dr.api import create_app
+from evidencegraph_dr.models import create_run
+from evidencegraph_dr.runtime.control import RunControlStore
+from evidencegraph_dr.storage import RunStore
 
 
 def test_api_creates_run_and_serves_artifacts(tmp_path, monkeypatch):
@@ -83,4 +88,140 @@ def test_api_lists_recent_runs_with_latest_first(tmp_path, monkeypatch):
     runs = client.get("/api/runs").json()
 
     assert [run["run_id"] for run in runs[:2]] == [second["run_id"], first["run_id"]]
-    assert runs[0]["query"] == "第二个任务"
+    assert runs[0]["query"] == second["query"]
+
+
+def test_api_pause_requests_control_and_returns_202(tmp_path):
+    store = RunStore(tmp_path)
+    run = store.save(create_run(runs_dir=tmp_path, query="pause", retriever="demo", max_sources=1))
+    client = TestClient(create_app(runs_dir=tmp_path))
+
+    response = client.post(f"/api/runs/{run.run_id}/pause")
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "pause_requested"
+    assert RunControlStore(run.output_paths["control"]).read().pause_requested is True
+
+
+def test_api_resume_starts_one_background_resume_and_returns_202(tmp_path, monkeypatch):
+    calls = []
+
+    class FakePipeline:
+        def __init__(self, **kwargs):
+            pass
+
+        def resume_existing(self, run_id):
+            calls.append(run_id)
+
+    class FakeThread:
+        def __init__(self, *, target, args, **kwargs):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    store = RunStore(tmp_path)
+    run = create_run(runs_dir=tmp_path, query="resume", retriever="demo", max_sources=1)
+    run = store.save(run.model_copy(update={"status": "paused"}))
+    monkeypatch.setattr(api_module, "EvidenceGraphPipeline", FakePipeline)
+    monkeypatch.setattr(api_module, "Thread", FakeThread)
+    client = TestClient(create_app(runs_dir=tmp_path))
+
+    response = client.post(f"/api/runs/{run.run_id}/resume")
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "resume_requested"
+    assert calls == [run.run_id]
+
+
+def test_api_resume_rejects_completed_and_cancelled_runs(tmp_path):
+    store = RunStore(tmp_path)
+    client = TestClient(create_app(runs_dir=tmp_path))
+    statuses = []
+    for status in ("completed", "cancelled"):
+        run = create_run(runs_dir=tmp_path, query=status, retriever="demo", max_sources=1)
+        store.save(run.model_copy(update={"status": status}))
+        statuses.append(client.post(f"/api/runs/{run.run_id}/resume").status_code)
+
+    assert statuses == [409, 409]
+
+
+def test_api_cancel_paused_run_requests_cancel_and_wakes_checkpoint_once(tmp_path, monkeypatch):
+    calls = []
+
+    class FakePipeline:
+        def __init__(self, **kwargs):
+            pass
+
+        def resume_existing(self, run_id):
+            calls.append(run_id)
+
+    class FakeThread:
+        def __init__(self, *, target, args, **kwargs):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    store = RunStore(tmp_path)
+    run = create_run(runs_dir=tmp_path, query="cancel", retriever="demo", max_sources=1)
+    run = store.save(run.model_copy(update={"status": "paused"}))
+    monkeypatch.setattr(api_module, "EvidenceGraphPipeline", FakePipeline)
+    monkeypatch.setattr(api_module, "Thread", FakeThread)
+    client = TestClient(create_app(runs_dir=tmp_path))
+
+    first = client.post(f"/api/runs/{run.run_id}/cancel")
+    second = client.post(f"/api/runs/{run.run_id}/cancel")
+
+    assert first.status_code == second.status_code == 202
+    assert first.json()["status"] == "cancel_requested"
+    assert RunControlStore(run.output_paths["control"]).read().cancel_requested is True
+    assert calls == [run.run_id]
+
+
+def test_concurrent_resume_requests_across_app_instances_start_one_worker(tmp_path, monkeypatch):
+    calls = []
+    barrier = threading.Barrier(2)
+    original_transition_status = RunStore.transition_status
+
+    class FakePipeline:
+        def __init__(self, **kwargs):
+            pass
+
+        def resume_existing(self, run_id):
+            calls.append(run_id)
+
+    class FakeThread:
+        def __init__(self, *, target, args, **kwargs):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    def synchronized_transition_status(self, run_id, status, *, from_statuses):
+        barrier.wait(timeout=2)
+        return original_transition_status(
+            self,
+            run_id,
+            status,
+            from_statuses=from_statuses,
+        )
+
+    store = RunStore(tmp_path)
+    run = create_run(runs_dir=tmp_path, query="resume race", retriever="demo", max_sources=1)
+    run = store.save(run.model_copy(update={"status": "paused"}))
+    monkeypatch.setattr(api_module, "EvidenceGraphPipeline", FakePipeline)
+    monkeypatch.setattr(api_module, "Thread", FakeThread)
+    monkeypatch.setattr(RunStore, "transition_status", synchronized_transition_status)
+    clients = [TestClient(create_app(runs_dir=tmp_path)), TestClient(create_app(runs_dir=tmp_path))]
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        responses = list(
+            executor.map(lambda client: client.post(f"/api/runs/{run.run_id}/resume"), clients)
+        )
+
+    assert [response.status_code for response in responses] == [202, 202]
+    assert calls == [run.run_id]

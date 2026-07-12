@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 from collections.abc import Awaitable, Callable
+from time import perf_counter
 from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -33,12 +34,27 @@ def build_researcher_graph(
     tools: RuntimeTools,
     *,
     cancel_requested: Callable[[str], bool | Awaitable[bool]] = lambda run_id: False,
+    trace_event: Callable[..., None] = lambda **event: None,
 ):
     research_model = model.bind_tools([search_web, read_page, ResearchComplete])
+    agent_started_at: dict[str, float] = {}
 
     async def researcher(
         state: ResearcherState,
     ) -> Command[Literal["researcher_tools", "compress_research"]]:
+        agent_id, span_id, parent_span_id = _researcher_trace_ids(state)
+        if span_id not in agent_started_at:
+            agent_started_at[span_id] = perf_counter()
+            trace_event(
+                phase="researcher",
+                event_type="agent_started",
+                message=f"Researcher started for {state['unit'].topic}",
+                agent_id=agent_id,
+                span_id=span_id,
+                parent_span_id=parent_span_id,
+                status="running",
+                payload={"research_unit_id": state["unit"].unit_id},
+            )
         if await _cancel_requested(cancel_requested, state.get("run_id", "")):
             return Command(goto="compress_research")
         if state["budget"].researcher_exhausted(state.get("tool_call_iterations", 0)):
@@ -93,7 +109,13 @@ def build_researcher_graph(
 
         observations = await asyncio.gather(
             *[
-                execute_tool_safely(tools, tool_call, state["unit"].unit_id)
+                execute_tool_safely(
+                    tools,
+                    tool_call,
+                    state["unit"].unit_id,
+                    run_id=state.get("run_id", ""),
+                    trace_event=trace_event,
+                )
                 for tool_call in tool_calls
             ]
         )
@@ -160,6 +182,19 @@ def build_researcher_graph(
                 "error": "All research tool calls failed" if failed else None,
             }
         )
+        agent_id, span_id, parent_span_id = _researcher_trace_ids(state)
+        started_at = agent_started_at.pop(span_id, perf_counter())
+        trace_event(
+            phase="researcher",
+            event_type="agent_failed" if failed else "agent_completed",
+            message=f"Researcher {'failed' if failed else 'completed'} for {unit.topic}",
+            agent_id=agent_id,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
+            status=unit.status,
+            duration_ms=_duration_ms(started_at),
+            payload={"research_unit_id": unit.unit_id, "result_count": len(sources)},
+        )
         return {
             "unit": unit,
             "compressed_research": compressed_research,
@@ -180,25 +215,96 @@ async def execute_tool_safely(
     tools: RuntimeTools,
     tool_call: dict[str, Any],
     research_unit_id: str,
+    *,
+    run_id: str = "",
+    trace_event: Callable[..., None] = lambda **event: None,
 ) -> dict[str, Any]:
+    name = tool_call["name"]
+    if name == "ResearchComplete":
+        return {"content": "Research complete."}
+
+    agent_id = f"researcher-{research_unit_id}"
+    parent_span_id = f"researcher-{run_id}-{research_unit_id}"
+    span_id = f"tool-{tool_call['id']}"
+    args = tool_call.get("args", {})
+    started_at = perf_counter()
+    trace_event(
+        phase="tool",
+        event_type="tool_started",
+        message=f"{name} started",
+        agent_id=agent_id,
+        span_id=span_id,
+        parent_span_id=parent_span_id,
+        status="running",
+        payload={"tool_name": name, "arguments": args},
+    )
     try:
-        name = tool_call["name"]
-        args = tool_call.get("args", {})
         if name == "search_web":
             sources = await tools.search(
                 args["query"],
                 args.get("max_results", 5),
                 research_unit_id,
             )
+            _trace_tool_completed(
+                trace_event, name, agent_id, span_id, parent_span_id, started_at, len(sources)
+            )
             return {"content": json.dumps(sources, ensure_ascii=False), "sources": sources}
         if name == "read_page":
             page = await tools.read(args["url"])
+            _trace_tool_completed(
+                trace_event, name, agent_id, span_id, parent_span_id, started_at, 1
+            )
             return {"content": json.dumps(page, ensure_ascii=False)}
-        if name == "ResearchComplete":
-            return {"content": "Research complete."}
         raise ValueError(f"Unknown research tool: {name}")
     except Exception as exc:
+        trace_event(
+            phase="tool",
+            event_type="tool_failed",
+            message=f"{name} failed",
+            agent_id=agent_id,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
+            status="failed",
+            duration_ms=_duration_ms(started_at),
+            payload={"tool_name": name, "error": str(exc)},
+        )
         return {"content": f"Error executing tool: {exc}", "failed": True}
+
+
+def _researcher_trace_ids(state: ResearcherState) -> tuple[str, str, str]:
+    run_id = state.get("run_id", "")
+    unit_id = state["unit"].unit_id
+    return (
+        f"researcher-{unit_id}",
+        f"researcher-{run_id}-{unit_id}",
+        f"supervisor-{run_id}",
+    )
+
+
+def _trace_tool_completed(
+    trace_event: Callable[..., None],
+    name: str,
+    agent_id: str,
+    span_id: str,
+    parent_span_id: str,
+    started_at: float,
+    result_count: int,
+) -> None:
+    trace_event(
+        phase="tool",
+        event_type="tool_completed",
+        message=f"{name} completed",
+        agent_id=agent_id,
+        span_id=span_id,
+        parent_span_id=parent_span_id,
+        status="completed",
+        duration_ms=_duration_ms(started_at),
+        payload={"tool_name": name, "result_count": result_count},
+    )
+
+
+def _duration_ms(started_at: float) -> int:
+    return max(0, round((perf_counter() - started_at) * 1000))
 
 
 async def _cancel_requested(

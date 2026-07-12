@@ -176,6 +176,31 @@ def test_pipeline_generates_evidencegraph_artifacts(tmp_path, monkeypatch):
     assert isinstance(sources[0]["retrieval_rounds"], list)
 
 
+def test_production_pipeline_trace_distinguishes_supervisor_researcher_and_tool(tmp_path):
+    run = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True).run(
+        "runtime tracing",
+        retriever="demo",
+        max_sources=1,
+    )
+
+    events = [
+        json.loads(line)
+        for line in Path(run.output_paths["trace"]).read_text(encoding="utf-8").splitlines()
+    ]
+    supervisor = next(event for event in events if event.get("agent_id") == "supervisor")
+    researcher = next(
+        event for event in events if str(event.get("agent_id", "")).startswith("researcher-")
+    )
+    tool_started = next(event for event in events if event["event_type"] == "tool_started")
+    tool_finished = next(
+        event for event in events if event["event_type"] in {"tool_completed", "tool_failed"}
+    )
+
+    assert researcher["parent_span_id"] == supervisor["span_id"]
+    assert tool_started["parent_span_id"] == researcher["span_id"]
+    assert tool_started["span_id"] == tool_finished["span_id"]
+
+
 def test_pipeline_records_open_deep_research_source_reuse(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)

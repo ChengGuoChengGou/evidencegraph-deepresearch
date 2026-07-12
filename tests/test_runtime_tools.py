@@ -1,10 +1,14 @@
 import asyncio
+import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from evidencegraph_dr.models import TraceEvent
 from evidencegraph_dr.runtime.model import ModelSettings, build_chat_model
 from evidencegraph_dr.runtime.tools import RuntimeTools
+from evidencegraph_dr.storage import TraceWriter, read_trace
 from evidencegraph_dr.web_extract import PageReadResult
 
 
@@ -112,3 +116,42 @@ async def _run_with_ticker(operation, events, started, release_blocker):
         release_blocker.set()
 
     await asyncio.gather(operation, ticker())
+
+
+def test_trace_event_new_runtime_fields_are_optional_for_legacy_json():
+    event = TraceEvent.model_validate(
+        {
+            "run_id": "run-1",
+            "phase": "legacy",
+            "event_type": "legacy_event",
+            "message": "legacy",
+        }
+    )
+
+    assert event.agent_id is None
+    assert event.span_id is None
+    assert event.parent_span_id is None
+    assert event.status is None
+    assert event.duration_ms is None
+
+
+def test_trace_writer_keeps_parallel_events_as_complete_json_lines(tmp_path):
+    writer = TraceWriter(tmp_path / "trace.jsonl")
+
+    def append(index):
+        writer.append(
+            TraceEvent(
+                run_id="run-1",
+                phase="tool",
+                event_type="tool_started",
+                message=f"tool-{index}",
+            )
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(append, range(100)))
+
+    lines = (tmp_path / "trace.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 100
+    assert all(json.loads(line)["event_type"] == "tool_started" for line in lines)
+    assert len(read_trace(tmp_path / "trace.jsonl")) == 100

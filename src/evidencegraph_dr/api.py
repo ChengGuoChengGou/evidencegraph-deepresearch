@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from evidencegraph_dr.pipeline import EvidenceGraphPipeline
+from evidencegraph_dr.runtime.control import RunControlStore
 from evidencegraph_dr.storage import RunStore, read_json, read_trace
 from evidencegraph_dr.trace_timeline import build_timeline
 
@@ -23,6 +24,7 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
     root = Path(__file__).resolve().parents[2]
     resolved_runs_dir = runs_dir or root / "runs"
     store = RunStore(resolved_runs_dir)
+    control_lock = Lock()
     app = FastAPI(title="EvidenceGraph DeepResearch")
 
     @app.get("/", include_in_schema=False)
@@ -43,9 +45,17 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
         try:
             query = payload.query.strip()
             if payload.retriever == "demo":
-                return pipeline.run(query=query, retriever=payload.retriever, max_sources=payload.max_sources).model_dump()
+                return pipeline.run(
+                    query=query,
+                    retriever=payload.retriever,
+                    max_sources=payload.max_sources,
+                ).model_dump()
 
-            run = pipeline.create_run_record(query=query, retriever=payload.retriever, max_sources=payload.max_sources)
+            run = pipeline.create_run_record(
+                query=query,
+                retriever=payload.retriever,
+                max_sources=payload.max_sources,
+            )
             Thread(
                 target=_run_in_background,
                 args=(resolved_runs_dir, root, run),
@@ -58,11 +68,63 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
 
     @app.get("/api/runs")
     def list_runs() -> list[dict[str, Any]]:
-        return [run.model_dump() for run in sorted(store.list(), key=lambda run: run.updated_at, reverse=True)]
+        runs = sorted(store.list(), key=lambda run: run.updated_at, reverse=True)
+        return [run.model_dump() for run in runs]
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:
         return _get_run_or_404(store, run_id).model_dump()
+
+    @app.post("/api/runs/{run_id}/pause", status_code=202)
+    def pause_run(run_id: str) -> dict[str, Any]:
+        with control_lock:
+            run = _get_run_or_404(store, run_id)
+            RunControlStore(run.output_paths["control"]).request_pause()
+            updated, _, _ = store.transition_status(
+                run_id,
+                "pause_requested",
+                from_statuses={"created", "running", "failed", "resume_requested"},
+            )
+        return updated.model_dump()
+
+    @app.post("/api/runs/{run_id}/resume", status_code=202)
+    def resume_run(run_id: str) -> dict[str, Any]:
+        with control_lock:
+            _get_run_or_404(store, run_id)
+            run, claimed, previous_status = store.transition_status(
+                run_id,
+                "resume_requested",
+                from_statuses={"created", "paused", "failed"},
+            )
+            if previous_status in {"completed", "cancelled"}:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Cannot resume {previous_status} run",
+                )
+        if claimed:
+            _start_resume_thread(resolved_runs_dir, root, run)
+        return run.model_dump()
+
+    @app.post("/api/runs/{run_id}/cancel", status_code=202)
+    def cancel_run(run_id: str) -> dict[str, Any]:
+        with control_lock:
+            run = _get_run_or_404(store, run_id)
+            RunControlStore(run.output_paths["control"]).request_cancel()
+            updated, claimed, previous_status = store.transition_status(
+                run_id,
+                "cancel_requested",
+                from_statuses={
+                    "created",
+                    "running",
+                    "pause_requested",
+                    "paused",
+                    "resume_requested",
+                    "failed",
+                },
+            )
+        if claimed and previous_status == "paused":
+            _start_resume_thread(resolved_runs_dir, root, updated)
+        return updated.model_dump()
 
     @app.get("/api/runs/{run_id}/trace")
     def get_trace(run_id: str) -> dict[str, Any]:
@@ -94,8 +156,35 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
 
 
 def _run_in_background(runs_dir: Path, project_root: Path, run) -> None:
-    pipeline = EvidenceGraphPipeline(runs_dir=runs_dir, project_root=project_root, require_llm=run.retriever != "demo")
+    pipeline = EvidenceGraphPipeline(
+        runs_dir=runs_dir,
+        project_root=project_root,
+        require_llm=run.retriever != "demo",
+    )
     pipeline.run_existing(run)
+
+
+def _resume_in_background(
+    runs_dir: Path,
+    project_root: Path,
+    run_id: str,
+    require_llm: bool,
+) -> None:
+    pipeline = EvidenceGraphPipeline(
+        runs_dir=runs_dir,
+        project_root=project_root,
+        require_llm=require_llm,
+    )
+    pipeline.resume_existing(run_id)
+
+
+def _start_resume_thread(runs_dir: Path, project_root: Path, run) -> None:
+    Thread(
+        target=_resume_in_background,
+        args=(runs_dir, project_root, run.run_id, run.retriever != "demo"),
+        daemon=True,
+        name=f"research-resume-{run.run_id}",
+    ).start()
 
 
 def _get_run_or_404(store: RunStore, run_id: str):

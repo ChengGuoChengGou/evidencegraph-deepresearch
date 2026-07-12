@@ -33,6 +33,11 @@ class TraceEvent(BaseModel):
     event_type: str
     message: str
     timestamp: str = Field(default_factory=utc_now)
+    agent_id: str | None = None
+    span_id: str | None = None
+    parent_span_id: str | None = None
+    status: str | None = None
+    duration_ms: int | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
 
 

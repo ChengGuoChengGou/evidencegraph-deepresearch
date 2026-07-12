@@ -100,6 +100,68 @@ def test_researcher_searches_completes_and_compresses_offline():
     assert result["compressed_research"]
 
 
+def test_researcher_traces_agent_and_real_tool_with_stable_parented_spans():
+    events = []
+    graph = build_researcher_graph(
+        FakeResearchModel(),
+        RuntimeTools(
+            retrieve=lambda query, retriever, max_sources: [
+                {"title": "Python jobs", "url": "https://example.com/jobs", "snippet": query}
+            ],
+            page_reader=lambda url: None,
+        ),
+        trace_event=lambda **event: events.append(event),
+    )
+
+    asyncio.run(graph.ainvoke(researcher_state()))
+
+    researcher_events = [event for event in events if event["event_type"].startswith("agent_")]
+    tool_events = [event for event in events if event["event_type"].startswith("tool_")]
+    assert [event["event_type"] for event in researcher_events] == ["agent_started", "agent_completed"]
+    assert researcher_events[0]["agent_id"] == "researcher-unit-1"
+    assert researcher_events[0]["parent_span_id"] == "supervisor-run-1"
+    assert researcher_events[0]["span_id"] == researcher_events[1]["span_id"]
+    assert [event["event_type"] for event in tool_events] == ["tool_started", "tool_completed"]
+    assert tool_events[0]["span_id"] == tool_events[1]["span_id"] == "tool-search-1"
+    assert tool_events[0]["parent_span_id"] == researcher_events[0]["span_id"]
+    assert tool_events[1]["payload"]["result_count"] == 1
+    assert tool_events[1]["duration_ms"] >= 0
+
+
+def test_researcher_traces_failed_tool_with_error_summary():
+    events = []
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "search_web",
+                    "args": {"query": "failure", "max_results": 1},
+                    "id": "search-failed",
+                    "type": "tool_call",
+                }],
+            ),
+            AIMessage(content="No sources."),
+        ]
+    )
+
+    def failing_retrieve(query, retriever, max_sources):
+        raise RuntimeError("offline failure")
+
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(retrieve=failing_retrieve, page_reader=lambda url: None),
+        trace_event=lambda **event: events.append(event),
+    )
+
+    asyncio.run(graph.ainvoke(researcher_state(max_tool_calls=1)))
+
+    failed = next(event for event in events if event["event_type"] == "tool_failed")
+    assert failed["status"] == "failed"
+    assert failed["payload"]["error"] == "offline failure"
+    assert failed["duration_ms"] >= 0
+
+
 def test_researcher_compresses_when_model_returns_no_tool_calls():
     model = ScriptedModel(
         [

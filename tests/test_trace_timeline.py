@@ -33,3 +33,39 @@ def test_build_timeline_groups_trace_events_and_computes_duration_seconds():
     assert timeline["phases"][0]["duration_seconds"] == 5.0
     assert timeline["phases"][0]["event_count"] == 2
     assert timeline["phases"][1]["phase"] == "llm"
+
+
+def test_build_timeline_aggregates_agents_and_started_tool_calls():
+    events = [
+        _runtime_event(0, "agent_started", "supervisor", "supervisor-1"),
+        _runtime_event(1, "agent_started", "researcher-unit-1", "researcher-1", "supervisor-1"),
+        _runtime_event(2, "tool_started", "researcher-unit-1", "tool-search-1", "researcher-1"),
+        _runtime_event(3, "tool_completed", "researcher-unit-1", "tool-search-1", "researcher-1"),
+        _runtime_event(4, "agent_started", "researcher-unit-2", "researcher-2", "supervisor-1"),
+        _runtime_event(5, "tool_started", "researcher-unit-2", "tool-read-1", "researcher-2"),
+        _runtime_event(6, "tool_failed", "researcher-unit-2", "tool-read-1", "researcher-2"),
+    ]
+
+    timeline = build_timeline(events)
+
+    assert timeline["agent_count"] == 3
+    assert timeline["tool_call_count"] == 2
+    assert timeline["agents"]["researcher-unit-1"]["parent_span_id"] == "supervisor-1"
+    assert timeline["agents"]["researcher-unit-2"]["span_id"] == "researcher-2"
+    assert timeline["phases"]
+    assert timeline["total_duration_seconds"] == 6.0
+
+
+def _runtime_event(second, event_type, agent_id, span_id, parent_span_id=None):
+    return {
+        "phase": "runtime",
+        "event_type": event_type,
+        "message": event_type,
+        "timestamp": f"2026-07-12T00:00:0{second}+00:00",
+        "agent_id": agent_id,
+        "span_id": span_id,
+        "parent_span_id": parent_span_id,
+        "status": "failed" if event_type == "tool_failed" else None,
+        "duration_ms": 7 if event_type.startswith("tool_") else None,
+        "payload": {},
+    }

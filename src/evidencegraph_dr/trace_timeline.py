@@ -6,11 +6,11 @@ from typing import Any
 
 def build_timeline(events: list[dict[str, Any]]) -> dict[str, Any]:
     if not events:
-        return {"total_duration_seconds": 0.0, "phases": []}
+        return _empty_timeline()
 
     parsed = [(event, _parse_timestamp(event["timestamp"])) for event in events if event.get("timestamp")]
     if not parsed:
-        return {"total_duration_seconds": 0.0, "phases": []}
+        return _empty_timeline()
 
     total_duration = round((parsed[-1][1] - parsed[0][1]).total_seconds(), 4)
     grouped: dict[str, list[tuple[dict[str, Any], datetime]]] = {}
@@ -37,7 +37,45 @@ def build_timeline(events: list[dict[str, Any]]) -> dict[str, Any]:
             }
         )
 
-    return {"total_duration_seconds": total_duration, "phases": phases}
+    agents: dict[str, dict[str, Any]] = {}
+    for event, _ in parsed:
+        agent_id = event.get("agent_id")
+        if not agent_id:
+            continue
+        agent = agents.setdefault(
+            agent_id,
+            {
+                "agent_id": agent_id,
+                "span_id": None,
+                "parent_span_id": None,
+                "status": None,
+                "duration_ms": None,
+            },
+        )
+        if str(event.get("event_type", "")).startswith("agent_"):
+            for key in ("span_id", "parent_span_id", "status", "duration_ms"):
+                if event.get(key) is not None:
+                    agent[key] = event[key]
+
+    return {
+        "total_duration_seconds": total_duration,
+        "phases": phases,
+        "agent_count": len(agents),
+        "tool_call_count": sum(
+            1 for event, _ in parsed if event.get("event_type") == "tool_started"
+        ),
+        "agents": agents,
+    }
+
+
+def _empty_timeline() -> dict[str, Any]:
+    return {
+        "total_duration_seconds": 0.0,
+        "phases": [],
+        "agent_count": 0,
+        "tool_call_count": 0,
+        "agents": {},
+    }
 
 
 def _parse_timestamp(value: str) -> datetime:
