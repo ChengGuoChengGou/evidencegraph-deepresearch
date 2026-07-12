@@ -58,6 +58,30 @@ class RunStore:
             updated = current.model_copy(update={"status": status, "updated_at": utc_now()})
             return self._save_unlocked(updated), True, previous_status
 
+    def claim_resume(
+        self,
+        run_id: str,
+        *,
+        output_paths: dict[str, str] | None = None,
+    ) -> tuple[ResearchRun, bool, str]:
+        state_path = self.runs_dir / run_id / "run_state.json"
+        with _run_lock(state_path):
+            current = self._get_unlocked(state_path)
+            previous_status = current.status
+            if previous_status not in {"paused", "failed"}:
+                return current, False, previous_status
+            if output_paths:
+                merged_paths = {**output_paths, **current.output_paths}
+                if merged_paths != current.output_paths:
+                    current = self._save_unlocked(
+                        current.model_copy(update={"output_paths": merged_paths})
+                    )
+            RunControlStore(current.output_paths["control"]).clear_pause()
+            updated = current.model_copy(
+                update={"status": "resume_requested", "updated_at": utc_now()}
+            )
+            return self._save_unlocked(updated), True, previous_status
+
     def claim_control(
         self,
         run_id: str,

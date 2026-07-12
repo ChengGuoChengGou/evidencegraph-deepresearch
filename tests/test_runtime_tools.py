@@ -1,8 +1,8 @@
 import asyncio
 import json
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -160,7 +160,7 @@ def test_trace_writer_keeps_parallel_events_as_complete_json_lines(tmp_path):
     assert len(read_trace(path)) == 100
 
 
-def test_read_trace_waits_for_in_progress_writer_line(tmp_path):
+def test_read_trace_waits_for_in_progress_writer_line(tmp_path, monkeypatch):
     path = tmp_path / "trace.jsonl"
     TraceWriter(path).append(
         TraceEvent(
@@ -171,6 +171,24 @@ def test_read_trace_waits_for_in_progress_writer_line(tmp_path):
         )
     )
     lock = storage_module._trace_lock(path)
+    attempted = threading.Event()
+    original_trace_lock = storage_module._trace_lock
+
+    class LockProbe:
+        def __enter__(self):
+            attempted.set()
+            lock.acquire()
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            lock.release()
+
+    def probed_trace_lock(candidate):
+        if Path(candidate).resolve() == path.resolve():
+            return LockProbe()
+        return original_trace_lock(candidate)
+
+    monkeypatch.setattr(storage_module, "_trace_lock", probed_trace_lock)
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         lock.acquire()
@@ -179,7 +197,7 @@ def test_read_trace_waits_for_in_progress_writer_line(tmp_path):
                 handle.write('{"run_id":"run-2"')
                 handle.flush()
                 reader = executor.submit(read_trace, path)
-                time.sleep(0.05)
+                assert attempted.wait(timeout=2) is True
                 assert reader.done() is False
                 handle.write(
                     ',"phase":"tool","event_type":"tool_completed",'

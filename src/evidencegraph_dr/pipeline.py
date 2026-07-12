@@ -73,17 +73,28 @@ class EvidenceGraphPipeline:
         run = self.store.ensure_output_paths(run.run_id, candidate.output_paths)
         return self._execute_existing(run, resume=False)
 
-    def resume_existing(self, run_id: str) -> ResearchRun:
+    def resume_existing(self, run_id: str, *, preclaimed: bool = False) -> ResearchRun:
         candidate = self._with_runtime_paths(self.store.get(run_id))
-        run = self.store.ensure_output_paths(run_id, candidate.output_paths)
-        RunControlStore(run.output_paths["control"]).clear_pause()
+        if preclaimed:
+            run = self.store.ensure_output_paths(run_id, candidate.output_paths)
+        else:
+            run, claimed, _ = self.store.claim_resume(
+                run_id,
+                output_paths=candidate.output_paths,
+            )
+            if not claimed:
+                return run
         return self._execute_existing(run, resume=True)
 
     def _execute_existing(self, run: ResearchRun, *, resume: bool) -> ResearchRun:
         trace = TraceWriter(run.output_paths["trace"])
         event_type = "run_resumed" if resume else "run_started"
         self._event(trace, run, "run", event_type, "研究任务已创建。", {"query": run.query, "retriever": run.retriever})
-        run = self.store.update_status(run, "running")
+        run, _, _ = self.store.transition_status(
+            run.run_id,
+            "running",
+            from_statuses={"resume_requested"} if resume else {"created"},
+        )
 
         try:
             workflow_holder: dict[str, dict[str, Any]] = {}

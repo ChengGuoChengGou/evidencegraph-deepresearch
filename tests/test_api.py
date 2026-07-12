@@ -110,7 +110,8 @@ def test_api_resume_starts_one_background_resume_and_returns_202(tmp_path, monke
         def __init__(self, **kwargs):
             pass
 
-        def resume_existing(self, run_id):
+        def resume_existing(self, run_id, *, preclaimed=False):
+            assert preclaimed is True
             calls.append(run_id)
 
     class FakeThread:
@@ -133,6 +134,35 @@ def test_api_resume_starts_one_background_resume_and_returns_202(tmp_path, monke
     assert response.status_code == 202
     assert response.json()["status"] == "resume_requested"
     assert calls == [run.run_id]
+
+
+def test_new_pause_after_resume_claim_is_consumed_by_preclaimed_worker(tmp_path, monkeypatch):
+    pipeline = api_module.EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("resume then pause", retriever="demo", max_sources=1)
+    RunControlStore(run.output_paths["control"]).request_pause()
+    run = pipeline.run_existing(run)
+    assert run.status == "paused"
+    captured = []
+
+    class CapturedThread:
+        def __init__(self, *, target, args, **kwargs):
+            captured.append((target, args))
+
+        def start(self):
+            return None
+
+    monkeypatch.setattr(api_module, "Thread", CapturedThread)
+    client = TestClient(create_app(runs_dir=tmp_path))
+
+    resumed = client.post(f"/api/runs/{run.run_id}/resume")
+    paused_again = client.post(f"/api/runs/{run.run_id}/pause")
+    target, args = captured[0]
+    target(*args)
+
+    assert resumed.status_code == paused_again.status_code == 202
+    assert resumed.json()["status"] == "resume_requested"
+    assert paused_again.json()["status"] == "pause_requested"
+    assert RunStore(tmp_path).get(run.run_id).status == "paused"
 
 
 def test_api_resume_rejects_completed_and_cancelled_runs(tmp_path):
@@ -210,7 +240,8 @@ def test_api_cancel_paused_run_requests_cancel_and_wakes_checkpoint_once(tmp_pat
         def __init__(self, **kwargs):
             pass
 
-        def resume_existing(self, run_id):
+        def resume_existing(self, run_id, *, preclaimed=False):
+            assert preclaimed is True
             calls.append(run_id)
 
     class FakeThread:
@@ -240,13 +271,14 @@ def test_api_cancel_paused_run_requests_cancel_and_wakes_checkpoint_once(tmp_pat
 def test_concurrent_resume_requests_across_app_instances_start_one_worker(tmp_path, monkeypatch):
     calls = []
     barrier = threading.Barrier(2)
-    original_transition_status = RunStore.transition_status
+    original_claim_resume = RunStore.claim_resume
 
     class FakePipeline:
         def __init__(self, **kwargs):
             pass
 
-        def resume_existing(self, run_id):
+        def resume_existing(self, run_id, *, preclaimed=False):
+            assert preclaimed is True
             calls.append(run_id)
 
     class FakeThread:
@@ -257,13 +289,12 @@ def test_concurrent_resume_requests_across_app_instances_start_one_worker(tmp_pa
         def start(self):
             self.target(*self.args)
 
-    def synchronized_transition_status(self, run_id, status, *, from_statuses):
+    def synchronized_claim_resume(self, run_id, *, output_paths=None):
         barrier.wait(timeout=2)
-        return original_transition_status(
+        return original_claim_resume(
             self,
             run_id,
-            status,
-            from_statuses=from_statuses,
+            output_paths=output_paths,
         )
 
     store = RunStore(tmp_path)
@@ -271,7 +302,7 @@ def test_concurrent_resume_requests_across_app_instances_start_one_worker(tmp_pa
     run = store.save(run.model_copy(update={"status": "paused"}))
     monkeypatch.setattr(api_module, "EvidenceGraphPipeline", FakePipeline)
     monkeypatch.setattr(api_module, "Thread", FakeThread)
-    monkeypatch.setattr(RunStore, "transition_status", synchronized_transition_status)
+    monkeypatch.setattr(RunStore, "claim_resume", synchronized_claim_resume)
     clients = [TestClient(create_app(runs_dir=tmp_path)), TestClient(create_app(runs_dir=tmp_path))]
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -312,7 +343,8 @@ def test_background_resume_failure_does_not_overwrite_completed_run(tmp_path, mo
         def __init__(self, **kwargs):
             self.store = RunStore(kwargs["runs_dir"])
 
-        def resume_existing(self, run_id):
+        def resume_existing(self, run_id, *, preclaimed=False):
+            assert preclaimed is True
             current = self.store.get(run_id)
             self.store.update_status(current, "completed")
             raise RuntimeError("late resume failure")
@@ -322,4 +354,58 @@ def test_background_resume_failure_does_not_overwrite_completed_run(tmp_path, mo
     api_module._resume_in_background(tmp_path, tmp_path, run.run_id, False)
 
     assert store.get(run.run_id).status == "completed"
+    assert read_trace(run.output_paths["trace"]) == []
+
+
+def test_paused_cancel_worker_startup_failure_converges_cancel_request_to_failed(
+    tmp_path,
+    monkeypatch,
+):
+    store = RunStore(tmp_path)
+    run = create_run(runs_dir=tmp_path, query="cancel wake failure", retriever="demo", max_sources=1)
+    run = store.save(run.model_copy(update={"status": "cancel_requested"}))
+
+    class FailingPipeline:
+        def __init__(self, **kwargs):
+            raise RuntimeError("cancel wake construction failed")
+
+    monkeypatch.setattr(api_module, "EvidenceGraphPipeline", FailingPipeline)
+
+    api_module._resume_in_background(
+        tmp_path,
+        tmp_path,
+        run.run_id,
+        False,
+        launch_reason="paused_cancel",
+    )
+
+    assert store.get(run.run_id).status == "failed"
+    assert read_trace(run.output_paths["trace"])[-1]["payload"]["error"] == (
+        "cancel wake construction failed"
+    )
+
+
+def test_paused_cancel_worker_failure_does_not_overwrite_normal_paused_state(
+    tmp_path,
+    monkeypatch,
+):
+    store = RunStore(tmp_path)
+    run = create_run(runs_dir=tmp_path, query="normal pause", retriever="demo", max_sources=1)
+    run = store.save(run.model_copy(update={"status": "paused"}))
+
+    class FailingPipeline:
+        def __init__(self, **kwargs):
+            raise RuntimeError("late paused failure")
+
+    monkeypatch.setattr(api_module, "EvidenceGraphPipeline", FailingPipeline)
+
+    api_module._resume_in_background(
+        tmp_path,
+        tmp_path,
+        run.run_id,
+        False,
+        launch_reason="paused_cancel",
+    )
+
+    assert store.get(run.run_id).status == "paused"
     assert read_trace(run.output_paths["trace"]) == []

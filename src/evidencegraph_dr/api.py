@@ -91,18 +91,19 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
     def resume_run(run_id: str) -> dict[str, Any]:
         with control_lock:
             _get_run_or_404(store, run_id)
-            run, claimed, previous_status = store.transition_status(
-                run_id,
-                "resume_requested",
-                from_statuses={"paused", "failed"},
-            )
+            run, claimed, previous_status = store.claim_resume(run_id)
             if previous_status in {"completed", "cancelled"}:
                 raise HTTPException(
                     status_code=409,
                     detail=f"Cannot resume {previous_status} run",
                 )
         if claimed:
-            _start_resume_thread(resolved_runs_dir, root, run)
+            _start_resume_thread(
+                resolved_runs_dir,
+                root,
+                run,
+                launch_reason="resume",
+            )
         return run.model_dump()
 
     @app.post("/api/runs/{run_id}/cancel", status_code=202)
@@ -122,7 +123,12 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
                 request="cancel",
             )
         if claimed and previous_status == "paused":
-            _start_resume_thread(resolved_runs_dir, root, updated)
+            _start_resume_thread(
+                resolved_runs_dir,
+                root,
+                updated,
+                launch_reason="paused_cancel",
+            )
         return updated.model_dump()
 
     @app.get("/api/runs/{run_id}/trace")
@@ -168,6 +174,7 @@ def _resume_in_background(
     project_root: Path,
     run_id: str,
     require_llm: bool,
+    launch_reason: str = "resume",
 ) -> None:
     try:
         pipeline = EvidenceGraphPipeline(
@@ -175,14 +182,14 @@ def _resume_in_background(
             project_root=project_root,
             require_llm=require_llm,
         )
-        pipeline.resume_existing(run_id)
+        pipeline.resume_existing(run_id, preclaimed=True)
     except Exception as exc:
         store = RunStore(runs_dir)
         try:
             run, claimed, _ = store.transition_status(
                 run_id,
                 "failed",
-                from_statuses={"resume_requested", "running"},
+                from_statuses=_owned_worker_statuses(launch_reason),
             )
         except FileNotFoundError:
             return
@@ -194,18 +201,40 @@ def _resume_in_background(
                     event_type="run_failed",
                     message=str(exc),
                     status="failed",
-                    payload={"error": str(exc), "operation": "resume"},
+                    payload={
+                        "error": str(exc),
+                        "operation": "resume",
+                        "launch_reason": launch_reason,
+                    },
                 )
             )
 
 
-def _start_resume_thread(runs_dir: Path, project_root: Path, run) -> None:
+def _start_resume_thread(
+    runs_dir: Path,
+    project_root: Path,
+    run,
+    *,
+    launch_reason: str,
+) -> None:
     Thread(
         target=_resume_in_background,
-        args=(runs_dir, project_root, run.run_id, run.retriever != "demo"),
+        args=(
+            runs_dir,
+            project_root,
+            run.run_id,
+            run.retriever != "demo",
+            launch_reason,
+        ),
         daemon=True,
         name=f"research-resume-{run.run_id}",
     ).start()
+
+
+def _owned_worker_statuses(launch_reason: str) -> set[str]:
+    if launch_reason == "paused_cancel":
+        return {"cancel_requested", "running", "pause_requested", "resume_requested"}
+    return {"resume_requested", "running", "pause_requested", "cancel_requested"}
 
 
 def _get_run_or_404(store: RunStore, run_id: str):

@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import evidencegraph_dr.pipeline as pipeline_module
 import pytest
@@ -581,6 +582,52 @@ def test_pipeline_pauses_and_resumes_from_sqlite_checkpoint(tmp_path):
     assert resumed.status == "completed"
     assert RunControlStore(resumed.output_paths["control"]).read().pause_requested is False
     assert Path(resumed.output_paths["report"]).exists()
+
+
+def test_direct_resume_atomically_claims_and_clears_old_pause(tmp_path):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("direct resume claim", retriever="demo", max_sources=1)
+    run = pipeline.store.update_status(run, "paused")
+    RunControlStore(run.output_paths["control"]).request_pause()
+    observed = []
+    pipeline._execute_existing = lambda claimed, *, resume: (
+        observed.append(
+            (
+                claimed.status,
+                RunControlStore(claimed.output_paths["control"]).read().pause_requested,
+            )
+        )
+        or claimed
+    )
+
+    resumed = pipeline.resume_existing(run.run_id)
+
+    assert resumed.status == "resume_requested"
+    assert observed == [("resume_requested", False)]
+
+
+@pytest.mark.parametrize("requested_status", ["pause_requested", "cancel_requested"])
+def test_owned_worker_does_not_overwrite_new_control_status_with_running(
+    tmp_path,
+    requested_status,
+):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("owned worker", retriever="demo", max_sources=1)
+    run = pipeline.store.update_status(run, "resume_requested")
+    run = pipeline.store.update_status(run, requested_status)
+    observed = []
+    pipeline._runtime_dependencies = lambda *args: None
+
+    def fake_invoke_graph(current, *args, **kwargs):
+        observed.append(pipeline.store.get(current.run_id).status)
+        return {"status": "paused"}, SimpleNamespace(interrupts=[object()])
+
+    pipeline._invoke_graph = fake_invoke_graph
+
+    result = pipeline._execute_existing(run, resume=True)
+
+    assert observed == [requested_status]
+    assert result.status == "paused"
 
 
 def test_run_existing_merges_runtime_paths_without_overwriting_newer_disk_status(tmp_path):
