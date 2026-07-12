@@ -35,6 +35,7 @@ class RunStore:
             current = self._get_unlocked(state_path)
             merged_paths = {**output_paths, **current.output_paths}
             if merged_paths == current.output_paths:
+                self._ensure_control_unlocked(current)
                 return current
             return self._save_unlocked(
                 current.model_copy(
@@ -120,11 +121,15 @@ class RunStore:
             run.model_dump_json(indent=2),
             encoding="utf-8",
         )
+        self._ensure_control_unlocked(run)
+        return run
+
+    @staticmethod
+    def _ensure_control_unlocked(run: ResearchRun) -> None:
         if control_value := run.output_paths.get("control"):
             control_path = Path(control_value)
             if not control_path.exists():
                 control_path.write_text(RunControl().model_dump_json(indent=2), encoding="utf-8")
-        return run
 
     @staticmethod
     def _get_unlocked(state_path: Path) -> ResearchRun:

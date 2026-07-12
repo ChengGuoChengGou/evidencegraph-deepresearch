@@ -1,3 +1,4 @@
+import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -5,10 +6,13 @@ from types import SimpleNamespace
 
 import evidencegraph_dr.pipeline as pipeline_module
 import pytest
+from langchain_core.messages import AIMessage, ToolMessage
 from evidencegraph_dr.pipeline import EvidenceGraphPipeline
+from evidencegraph_dr.runtime.config import ResearchBudget
 from evidencegraph_dr.runtime.control import RunControlStore
 from evidencegraph_dr.runtime.state import ResearchUnit
 from evidencegraph_dr.runtime.tools import RuntimeTools
+from evidencegraph_dr.storage import read_trace
 from evidencegraph_dr.web_extract import PageReadResult
 
 
@@ -566,6 +570,115 @@ def test_runtime_factory_injects_trace_into_bound_callable_with_kwargs():
     assert result == ("value", {"trace_event": callback})
 
 
+def test_runtime_factory_injects_multiple_supported_optional_kwargs():
+    trace_callback = lambda **event: None
+    cancel_callback = lambda run_id: True
+
+    def factory(value, *, trace_event, cancel_requested):
+        return value, trace_event, cancel_requested
+
+    result = pipeline_module._build_runtime_component(
+        factory,
+        "value",
+        trace_event=trace_callback,
+        cancel_requested=cancel_callback,
+    )
+
+    assert result == ("value", trace_callback, cancel_callback)
+
+
+def test_runtime_factory_only_injects_optional_kwargs_supported_by_custom_factory():
+    trace_callback = lambda **event: None
+
+    def factory(value, *, trace_event):
+        return value, trace_event
+
+    result = pipeline_module._build_runtime_component(
+        factory,
+        "value",
+        trace_event=trace_callback,
+        cancel_requested=lambda run_id: True,
+    )
+
+    assert result == ("value", trace_callback)
+
+
+def test_pipeline_wires_control_cancellation_into_production_researcher(tmp_path):
+    run = EvidenceGraphPipeline(runs_dir=tmp_path).create_run_record(
+        "production cancellation wiring",
+        retriever="demo",
+        max_sources=1,
+    )
+    control_store = RunControlStore(run.output_paths["control"])
+    retrieval_calls = []
+
+    class CancellingModel:
+        def __init__(self):
+            self.invocations = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.invocations += 1
+            if self.invocations == 1:
+                control_store.request_cancel()
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "search_web",
+                            "args": {"query": "cancel boundary", "max_results": 1},
+                            "id": "search-after-cancel",
+                            "type": "tool_call",
+                        }
+                    ],
+                )
+            return AIMessage(content="Cancelled before tool execution.")
+
+    pipeline = EvidenceGraphPipeline(
+        runs_dir=tmp_path,
+        runtime_model=CancellingModel(),
+        runtime_tools=RuntimeTools(
+            retrieve=lambda query, retriever, max_sources: retrieval_calls.append(query) or [],
+            page_reader=lambda url: None,
+        ),
+        supervisor_factory=lambda model, researcher_graph: researcher_graph,
+    )
+    dependencies = pipeline._runtime_dependencies(
+        run,
+        pipeline_module.TraceWriter(run.output_paths["trace"]),
+        {},
+    )
+
+    result = asyncio.run(
+        dependencies.supervisor_graph.ainvoke(
+            {
+                "run_id": run.run_id,
+                "unit": ResearchUnit(
+                    unit_id="unit-production-cancel",
+                    topic="cancel boundary",
+                    status="planned",
+                ),
+                "researcher_messages": [],
+                "sources": [],
+                "raw_notes": [],
+                "tool_call_iterations": 0,
+                "budget": ResearchBudget(max_tool_calls_per_researcher=2),
+            }
+        )
+    )
+
+    cancellation_messages = [
+        message
+        for message in result["researcher_messages"]
+        if isinstance(message, ToolMessage)
+    ]
+    assert retrieval_calls == []
+    assert len(cancellation_messages) == 1
+    assert cancellation_messages[0].tool_call_id == "search-after-cancel"
+
+
 def test_pipeline_pauses_and_resumes_from_sqlite_checkpoint(tmp_path):
     pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
     run = pipeline.create_run_record("pause and resume", retriever="demo", max_sources=1)
@@ -700,6 +813,93 @@ def test_cancel_wins_after_interrupt_before_paused_commit_and_current_worker_fin
     assert control_store.read().cancel_requested is True
 
 
+def test_cancel_wins_before_completed_terminal_commit(tmp_path, monkeypatch):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("completed cancel race", retriever="demo", max_sources=1)
+    control_store = RunControlStore(run.output_paths["control"])
+    original_transition_status = pipeline.store.transition_status
+    injected = False
+    pipeline._runtime_dependencies = lambda *args: None
+    pipeline._invoke_graph = lambda *args, **kwargs: (
+        {"status": "completed"},
+        SimpleNamespace(interrupts=[]),
+    )
+
+    def racing_transition_status(run_id, status, *, from_statuses):
+        nonlocal injected
+        if status == "completed" and not injected:
+            injected = True
+            control_store.request_cancel()
+            original_transition_status(
+                run_id,
+                "cancel_requested",
+                from_statuses={"running", "pause_requested", "resume_requested"},
+            )
+        return original_transition_status(
+            run_id,
+            status,
+            from_statuses=from_statuses,
+        )
+
+    monkeypatch.setattr(pipeline.store, "transition_status", racing_transition_status)
+
+    result = pipeline.run_existing(run)
+
+    assert injected is True
+    assert result.status == "cancelled"
+    assert pipeline.store.get(run.run_id).status == "cancelled"
+
+
+def test_cancel_wins_before_failed_terminal_commit_and_error_is_traced(tmp_path):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("failed cancel race", retriever="demo", max_sources=1)
+    control_store = RunControlStore(run.output_paths["control"])
+    pipeline._runtime_dependencies = lambda *args: None
+
+    def fail_after_cancel(current, *args, **kwargs):
+        control_store.request_cancel()
+        pipeline.store.transition_status(
+            current.run_id,
+            "cancel_requested",
+            from_statuses={"running", "pause_requested", "resume_requested"},
+        )
+        raise RuntimeError("late worker failure")
+
+    pipeline._invoke_graph = fail_after_cancel
+
+    result = pipeline.run_existing(run)
+
+    assert result.status == "cancelled"
+    assert pipeline.store.get(run.run_id).status == "cancelled"
+    terminal = read_trace(run.output_paths["trace"])[-1]
+    assert terminal["event_type"] == "run_cancelled"
+    assert terminal["status"] == "cancelled"
+    assert terminal["payload"]["error"] == "late worker failure"
+
+
+def test_exception_returns_existing_cancelled_terminal_without_overwriting_it(tmp_path):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("existing cancelled race", retriever="demo", max_sources=1)
+    pipeline._runtime_dependencies = lambda *args: None
+
+    def fail_after_cancelled(current, *args, **kwargs):
+        pipeline.store.transition_status(
+            current.run_id,
+            "cancelled",
+            from_statuses={"running"},
+        )
+        raise RuntimeError("error after cancelled")
+
+    pipeline._invoke_graph = fail_after_cancelled
+
+    result = pipeline.run_existing(run)
+
+    assert result.status == "cancelled"
+    terminal = read_trace(run.output_paths["trace"])[-1]
+    assert terminal["event_type"] == "run_cancelled"
+    assert terminal["payload"]["error"] == "error after cancelled"
+
+
 def test_run_existing_merges_runtime_paths_without_overwriting_newer_disk_status(tmp_path):
     pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
     original = pipeline.create_run_record("stale startup", retriever="demo", max_sources=1)
@@ -717,6 +917,36 @@ def test_run_existing_merges_runtime_paths_without_overwriting_newer_disk_status
     assert merged.status == current.status == "pause_requested"
     assert {"checkpoint", "control", "research_units"} <= merged.output_paths.keys()
     assert pipeline.store.get(original.run_id).status == "pause_requested"
+
+
+def test_prepare_missing_control_does_not_rewrite_newer_status_after_path_lock(
+    tmp_path,
+    monkeypatch,
+):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("control initialization race", retriever="demo", max_sources=1)
+    Path(run.output_paths["control"]).unlink()
+    original_ensure_output_paths = pipeline.store.ensure_output_paths
+
+    def racing_ensure_output_paths(run_id, output_paths):
+        prepared = original_ensure_output_paths(run_id, output_paths)
+        newer = prepared.model_copy(update={"status": "cancel_requested"})
+        Path(prepared.output_paths["state"]).write_text(
+            newer.model_dump_json(indent=2),
+            encoding="utf-8",
+        )
+        return prepared
+
+    monkeypatch.setattr(
+        pipeline.store,
+        "ensure_output_paths",
+        racing_ensure_output_paths,
+    )
+
+    pipeline.prepare_existing_runtime_paths(run.run_id)
+
+    assert Path(run.output_paths["control"]).exists()
+    assert pipeline.store.get(run.run_id).status == "cancel_requested"
 
 
 def test_pipeline_cancel_command_finishes_without_report(tmp_path):

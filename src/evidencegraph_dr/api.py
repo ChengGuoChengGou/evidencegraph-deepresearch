@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from threading import Lock, Thread
 from typing import Any
@@ -90,13 +91,24 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
     @app.post("/api/runs/{run_id}/resume", status_code=202)
     def resume_run(run_id: str) -> dict[str, Any]:
         with control_lock:
-            _get_run_or_404(store, run_id)
-            run, claimed, previous_status = store.claim_resume(run_id)
-            if previous_status in {"completed", "cancelled"}:
+            existing = _get_run_or_404(store, run_id)
+            if existing.status in {"completed", "cancelled"}:
                 raise HTTPException(
                     status_code=409,
-                    detail=f"Cannot resume {previous_status} run",
+                    detail=f"Cannot resume {existing.status} run",
                 )
+            pipeline = EvidenceGraphPipeline(
+                runs_dir=resolved_runs_dir,
+                project_root=root,
+                require_llm=existing.retriever != "demo",
+            )
+            prepared = pipeline.prepare_existing_runtime_paths(run_id)
+            if prepared.status in {"paused", "failed"} and not _has_usable_checkpoint(prepared):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot resume run without a usable checkpoint.sqlite",
+                )
+            run, claimed, _ = store.claim_resume(run_id)
         if claimed:
             _start_resume_thread(
                 resolved_runs_dir,
@@ -186,7 +198,7 @@ def _resume_in_background(
     except Exception as exc:
         store = RunStore(runs_dir)
         try:
-            run, claimed, _ = store.transition_status(
+            run, claimed, current_status = store.transition_status(
                 run_id,
                 "failed",
                 from_statuses=_owned_worker_statuses(launch_reason),
@@ -208,6 +220,28 @@ def _resume_in_background(
                     },
                 )
             )
+        elif current_status == "cancel_requested":
+            run, cancelled, _ = store.transition_status(
+                run_id,
+                "cancelled",
+                from_statuses={"cancel_requested"},
+            )
+            if cancelled:
+                TraceWriter(run.output_paths["trace"]).append(
+                    TraceEvent(
+                        run_id=run_id,
+                        phase="run",
+                        event_type="run_cancelled",
+                        message="cancel_requested",
+                        status="cancelled",
+                        payload={
+                            "error": str(exc),
+                            "operation": "resume",
+                            "launch_reason": launch_reason,
+                            "worker_outcome": "failed",
+                        },
+                    )
+                )
 
 
 def _start_resume_thread(
@@ -233,8 +267,26 @@ def _start_resume_thread(
 
 def _owned_worker_statuses(launch_reason: str) -> set[str]:
     if launch_reason == "paused_cancel":
-        return {"cancel_requested", "running", "pause_requested", "resume_requested"}
-    return {"resume_requested", "running", "pause_requested", "cancel_requested"}
+        return {"running", "pause_requested", "resume_requested"}
+    return {"resume_requested", "running", "pause_requested"}
+
+
+def _has_usable_checkpoint(run) -> bool:
+    checkpoint_path = Path(run.output_paths["checkpoint"])
+    if not checkpoint_path.is_file():
+        return False
+    try:
+        connection = sqlite3.connect(f"file:{checkpoint_path}?mode=ro", uri=True)
+        try:
+            row = connection.execute(
+                "SELECT 1 FROM checkpoints WHERE thread_id = ? LIMIT 1",
+                (run.run_id,),
+            ).fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return False
+    return row is not None
 
 
 def _get_run_or_404(store: RunStore, run_id: str):

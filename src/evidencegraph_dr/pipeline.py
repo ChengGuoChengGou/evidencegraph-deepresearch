@@ -69,22 +69,25 @@ class EvidenceGraphPipeline:
 
     def run_existing(self, run: ResearchRun) -> ResearchRun:
         """Run the existing public pipeline API through the main LangGraph."""
-        candidate = self._with_runtime_paths(run)
-        run = self.store.ensure_output_paths(run.run_id, candidate.output_paths)
+        run = self.prepare_existing_runtime_paths(run.run_id)
         return self._execute_existing(run, resume=False)
 
     def resume_existing(self, run_id: str, *, preclaimed: bool = False) -> ResearchRun:
-        candidate = self._with_runtime_paths(self.store.get(run_id))
+        prepared = self.prepare_existing_runtime_paths(run_id)
         if preclaimed:
-            run = self.store.ensure_output_paths(run_id, candidate.output_paths)
+            run = prepared
         else:
             run, claimed, _ = self.store.claim_resume(
                 run_id,
-                output_paths=candidate.output_paths,
+                output_paths=prepared.output_paths,
             )
             if not claimed:
                 return run
         return self._execute_existing(run, resume=True)
+
+    def prepare_existing_runtime_paths(self, run_id: str) -> ResearchRun:
+        candidate = self._with_runtime_paths(self.store.get(run_id))
+        return self.store.ensure_output_paths(run_id, candidate.output_paths)
 
     def _execute_existing(self, run: ResearchRun, *, resume: bool) -> ResearchRun:
         trace = TraceWriter(run.output_paths["trace"])
@@ -124,7 +127,7 @@ class EvidenceGraphPipeline:
                     continue
                 return run
 
-            run = self.store.update_status(run, state["status"])
+            run = self._commit_terminal_status(run.run_id, state["status"])
             if run.status == "completed":
                 self._event(trace, run, "report", "storm_report_written", "已生成 STORM-style 结构化章节报告。")
                 self._event(trace, run, "run", "run_completed", "研究任务已完成。", {"llm_calls": self.llm_calls})
@@ -132,8 +135,38 @@ class EvidenceGraphPipeline:
                 self._event(trace, run, "run", "run_cancelled", "cancel_requested")
             return run
         except Exception as exc:
-            self._event(trace, run, "run", "run_failed", str(exc))
-            self.store.update_status(run, "failed")
+            run, failed_claimed, current_status = self.store.transition_status(
+                run.run_id,
+                "failed",
+                from_statuses={"running", "pause_requested", "resume_requested"},
+            )
+            if failed_claimed:
+                self._event(
+                    trace,
+                    run,
+                    "run",
+                    "run_failed",
+                    str(exc),
+                    {"error": str(exc)},
+                    status="failed",
+                )
+            elif current_status == "cancel_requested":
+                run, _, _ = self.store.transition_status(
+                    run.run_id,
+                    "cancelled",
+                    from_statuses={"cancel_requested"},
+                )
+            if run.status == "cancelled":
+                self._event(
+                    trace,
+                    run,
+                    "run",
+                    "run_cancelled",
+                    "cancel_requested",
+                    {"error": str(exc), "worker_outcome": "failed"},
+                    status="cancelled",
+                )
+                return run
             raise
 
     def _invoke_graph(
@@ -197,11 +230,16 @@ class EvidenceGraphPipeline:
                 **event,
             )
 
+        control_store = RunControlStore(run.output_paths["control"])
         researcher_graph = _build_runtime_component(
             self.researcher_factory,
             runtime_model,
             runtime_tools,
             trace_event=trace_runtime,
+            cancel_requested=lambda requested_run_id: (
+                requested_run_id == run.run_id
+                and control_store.read().cancel_requested
+            ),
         )
         supervisor_graph = _build_runtime_component(
             self.supervisor_factory,
@@ -209,8 +247,6 @@ class EvidenceGraphPipeline:
             researcher_graph,
             trace_event=trace_runtime,
         )
-        control_store = RunControlStore(run.output_paths["control"])
-
         def research_brief(state: dict[str, Any]) -> dict[str, Any]:
             self._event(trace, run, "llm", "research_brief_started", "正在调用 LLM 生成研究计划。")
             brief = self._research_brief(state["query"])
@@ -352,6 +388,25 @@ class EvidenceGraphPipeline:
         output_paths.setdefault("control", str(run_dir / "control.json"))
         output_paths.setdefault("research_units", str(run_dir / "research_units.json"))
         return run.model_copy(update={"output_paths": output_paths})
+
+    def _commit_terminal_status(self, run_id: str, status: str) -> ResearchRun:
+        active_statuses = {"running", "pause_requested", "resume_requested"}
+        from_statuses = active_statuses | (
+            {"cancel_requested"} if status == "cancelled" else set()
+        )
+        run, claimed, current_status = self.store.transition_status(
+            run_id,
+            status,
+            from_statuses=from_statuses,
+        )
+        if claimed or current_status != "cancel_requested":
+            return run
+        run, _, _ = self.store.transition_status(
+            run_id,
+            "cancelled",
+            from_statuses={"cancel_requested"},
+        )
+        return run
 
     def _research_brief(self, query: str) -> dict[str, Any]:
         if self._can_use_llm():
@@ -864,15 +919,18 @@ def _supports_runtime_model(candidate: Any) -> bool:
 def _build_runtime_component(
     factory: Callable[..., Any],
     *args: Any,
-    trace_event: Callable[..., None],
+    **optional_kwargs: Any,
 ) -> Any:
     try:
         signature = inspect.signature(factory)
     except (TypeError, ValueError):
         return factory(*args)
 
-    try:
-        signature.bind(*args, trace_event=trace_event)
-    except TypeError:
-        return factory(*args)
-    return factory(*args, trace_event=trace_event)
+    accepted_kwargs: dict[str, Any] = {}
+    for name, value in optional_kwargs.items():
+        try:
+            signature.bind_partial(*args, **accepted_kwargs, **{name: value})
+        except TypeError:
+            continue
+        accepted_kwargs[name] = value
+    return factory(*args, **accepted_kwargs)

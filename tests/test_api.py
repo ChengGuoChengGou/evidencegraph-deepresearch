@@ -110,6 +110,9 @@ def test_api_resume_starts_one_background_resume_and_returns_202(tmp_path, monke
         def __init__(self, **kwargs):
             pass
 
+        def prepare_existing_runtime_paths(self, run_id):
+            return RunStore(tmp_path).get(run_id)
+
         def resume_existing(self, run_id, *, preclaimed=False):
             assert preclaimed is True
             calls.append(run_id)
@@ -122,9 +125,10 @@ def test_api_resume_starts_one_background_resume_and_returns_202(tmp_path, monke
         def start(self):
             self.target(*self.args)
 
-    store = RunStore(tmp_path)
-    run = create_run(runs_dir=tmp_path, query="resume", retriever="demo", max_sources=1)
-    run = store.save(run.model_copy(update={"status": "paused"}))
+    pipeline = api_module.EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("resume", retriever="demo", max_sources=1)
+    RunControlStore(run.output_paths["control"]).request_pause()
+    run = pipeline.run_existing(run)
     monkeypatch.setattr(api_module, "EvidenceGraphPipeline", FakePipeline)
     monkeypatch.setattr(api_module, "Thread", FakeThread)
     client = TestClient(create_app(runs_dir=tmp_path))
@@ -175,6 +179,70 @@ def test_api_resume_rejects_completed_and_cancelled_runs(tmp_path):
         statuses.append(client.post(f"/api/runs/{run.run_id}/resume").status_code)
 
     assert statuses == [409, 409]
+
+
+def test_api_resume_migrates_old_runtime_paths_before_claim(tmp_path, monkeypatch):
+    pipeline = api_module.EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("legacy resume", retriever="demo", max_sources=1)
+    RunControlStore(run.output_paths["control"]).request_pause()
+    paused = pipeline.run_existing(run)
+    legacy_paths = {
+        key: value
+        for key, value in paused.output_paths.items()
+        if key not in {"checkpoint", "control", "research_units"}
+    }
+    Path(paused.output_paths["control"]).unlink()
+    RunStore(tmp_path).save(paused.model_copy(update={"output_paths": legacy_paths}))
+    threads = []
+
+    class CapturedThread:
+        def __init__(self, **kwargs):
+            threads.append(kwargs)
+
+        def start(self):
+            return None
+
+    monkeypatch.setattr(api_module, "Thread", CapturedThread)
+    response = TestClient(create_app(runs_dir=tmp_path)).post(
+        f"/api/runs/{run.run_id}/resume"
+    )
+
+    migrated = RunStore(tmp_path).get(run.run_id)
+    assert response.status_code == 202
+    assert response.json()["status"] == "resume_requested"
+    assert {"checkpoint", "control", "research_units"} <= migrated.output_paths.keys()
+    assert Path(migrated.output_paths["control"]).exists()
+    assert len(threads) == 1
+
+
+def test_api_resume_without_usable_checkpoint_returns_409_without_worker(tmp_path, monkeypatch):
+    run = RunStore(tmp_path).save(
+        create_run(
+            runs_dir=tmp_path,
+            query="missing checkpoint",
+            retriever="demo",
+            max_sources=1,
+        ).model_copy(update={"status": "paused"})
+    )
+    thread_calls = []
+
+    class ForbiddenThread:
+        def __init__(self, **kwargs):
+            thread_calls.append(kwargs)
+
+        def start(self):
+            raise AssertionError("resume worker must not start without a checkpoint")
+
+    monkeypatch.setattr(api_module, "Thread", ForbiddenThread)
+
+    response = TestClient(create_app(runs_dir=tmp_path)).post(
+        f"/api/runs/{run.run_id}/resume"
+    )
+
+    assert response.status_code == 409
+    assert "checkpoint" in response.json()["detail"].lower()
+    assert RunStore(tmp_path).get(run.run_id).status == "paused"
+    assert thread_calls == []
 
 
 def test_api_resume_does_not_claim_created_run_or_start_worker(tmp_path, monkeypatch):
@@ -277,6 +345,9 @@ def test_concurrent_resume_requests_across_app_instances_start_one_worker(tmp_pa
         def __init__(self, **kwargs):
             pass
 
+        def prepare_existing_runtime_paths(self, run_id):
+            return RunStore(tmp_path).get(run_id)
+
         def resume_existing(self, run_id, *, preclaimed=False):
             assert preclaimed is True
             calls.append(run_id)
@@ -297,9 +368,10 @@ def test_concurrent_resume_requests_across_app_instances_start_one_worker(tmp_pa
             output_paths=output_paths,
         )
 
-    store = RunStore(tmp_path)
-    run = create_run(runs_dir=tmp_path, query="resume race", retriever="demo", max_sources=1)
-    run = store.save(run.model_copy(update={"status": "paused"}))
+    pipeline = api_module.EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("resume race", retriever="demo", max_sources=1)
+    RunControlStore(run.output_paths["control"]).request_pause()
+    run = pipeline.run_existing(run)
     monkeypatch.setattr(api_module, "EvidenceGraphPipeline", FakePipeline)
     monkeypatch.setattr(api_module, "Thread", FakeThread)
     monkeypatch.setattr(RunStore, "claim_resume", synchronized_claim_resume)
@@ -357,7 +429,7 @@ def test_background_resume_failure_does_not_overwrite_completed_run(tmp_path, mo
     assert read_trace(run.output_paths["trace"]) == []
 
 
-def test_paused_cancel_worker_startup_failure_converges_cancel_request_to_failed(
+def test_paused_cancel_worker_startup_failure_preserves_cancel_terminal_and_traces_error(
     tmp_path,
     monkeypatch,
 ):
@@ -379,10 +451,11 @@ def test_paused_cancel_worker_startup_failure_converges_cancel_request_to_failed
         launch_reason="paused_cancel",
     )
 
-    assert store.get(run.run_id).status == "failed"
-    assert read_trace(run.output_paths["trace"])[-1]["payload"]["error"] == (
-        "cancel wake construction failed"
-    )
+    assert store.get(run.run_id).status == "cancelled"
+    terminal = read_trace(run.output_paths["trace"])[-1]
+    assert terminal["event_type"] == "run_cancelled"
+    assert terminal["status"] == "cancelled"
+    assert terminal["payload"]["error"] == "cancel wake construction failed"
 
 
 def test_paused_cancel_worker_failure_does_not_overwrite_normal_paused_state(
