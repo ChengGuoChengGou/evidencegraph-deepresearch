@@ -14,7 +14,7 @@
 |---|---|---|---|
 | copied | `vendor_src/open_deep_research/` | `state.py`、`configuration.py`、`deep_researcher.py`、`prompts.py`、`utils.py`、`LICENSE` | 上游调研快照保存在仓库，供审阅；当前 Python 包不 import 该目录。 |
 | adapted | `runtime/state.py` | `state.py`: `AgentState`、`SupervisorState`、`ResearcherState` 与 reducer 思路 | 本地定义 `ResearchGraphState`、`ResearcherState`、`ResearchUnit` 和 reducer；加入本地来源身份、证据和 artifact 字段。 |
-| adapted | `runtime/config.py` | `configuration.py`: 研究轮次、并发和工具调用限制配置 | 本地 `ResearchBudget` 实现固定的 Supervisor、Researcher、查询和来源上限；不是 `Configuration` 的复制。 |
+| adapted | `runtime/config.py` | `configuration.py`: 研究轮次、并发和工具调用限制配置 | 本地 `ResearchBudget` 实现 Supervisor、Researcher 和来源限制；`max_search_queries` 仅是未执行、未递增的配置字段，不是当前运行时强制执行的查询上限。它不是 `Configuration` 的复制。 |
 | adapted | `runtime/supervisor.py` | `deep_researcher.py`: `ConductResearch`、`ResearchComplete`、`supervisor`、`supervisor_tools` 的工具调用循环 | 本地保留“规划 - 执行工具 - 继续或结束”的结构，使用本地模型、预算、稳定研究单元 ID 和 trace。并行 `Send("research_team", ...)` 是本地对 LangGraph API 的使用，不宣称来自 vendor 快照中的文件。 |
 | adapted | `runtime/researcher.py` | `deep_researcher.py`: `researcher`、`researcher_tools`、`execute_tool_safely`、`compress_research` | 本地保留研究者工具循环、失败隔离和压缩终点；将搜索/MCP 工具替换为 `RuntimeTools.search/read`，并接入本地来源 reducer、预算、取消和 trace。 |
 | referenced | `runtime/graph.py`、`pipeline.py` | `deep_researcher.py` 的“简报 - 研究 - 最终产物”整体分层 | 主图阶段和现有 EvidenceGraph 的证据、报告、评估产物结合；没有复制上游的主图实现。 |

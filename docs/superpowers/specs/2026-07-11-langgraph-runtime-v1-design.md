@@ -63,7 +63,9 @@ Researcher 按 `researcher -> researcher_tools -> researcher/compress_research` 
 | `max_search_queries` | 12（配置字段；当前 V1 未将其递增为全局硬限制） |
 | `max_selected_sources` | 8 |
 
-Supervisor 达到迭代上限、没有工具调用或调用 `ResearchComplete` 时退出。Researcher 达到工具调用上限、没有工具调用、工具全部失败或收到取消时进入压缩/终止。单轮派发数和最终来源数量也受配置约束，API 的 `max_sources` 会进一步收窄最终来源数量。`max_search_queries` 已在 `ResearchBudget` 中声明，但当前实现未递增全局查询计数，不能把它描述为独立的终止条件。
+`max_selected_sources=8` 是 `ResearchBudget` 的类默认值，不是实际 run 的固定来源数。Pipeline 创建图输入时会构造 `ResearchBudget(max_selected_sources=run.max_sources)`；公开 API/Pipeline 的 run 默认 `max_sources=5`，API 接受范围为 1-8。
+
+Supervisor 达到迭代上限、没有工具调用或调用 `ResearchComplete` 时退出。Researcher 达到工具调用上限、没有工具调用、工具全部失败或收到取消时进入压缩/终止。单轮派发数和最终来源数量也受配置约束。`max_search_queries` 已在 `ResearchBudget` 中声明，但当前实现未递增全局查询计数，不能把它描述为独立的终止条件。
 
 达到预算时保留已有结果并继续进入证据、报告和评估，不把预算耗尽等同于 run 失败。
 
@@ -84,7 +86,7 @@ Supervisor 达到迭代上限、没有工具调用或调用 `ResearchComplete` �
 - 取消请求跳转到 `cancelled` 终点；Researcher 在工具执行前也检查取消；
 - resume 仅接受 `paused` 或 `failed`，清除暂停标志，重新打开相同 SQLite，并以 `Command(resume={"action": "continue"})` 或 `None` 继续。
 
-暂停和取消只在节点边界生效，不能强制停止已经开始的 HTTP 或 subprocess 调用。服务进程重启后不自动扫描或恢复任务；用户必须人工调用 resume API。没有外部 worker queue 承担恢复或重试。
+暂停和取消只在节点边界生效，不能强制停止已经开始的 HTTP 或 subprocess 调用。服务进程重启后不自动扫描或恢复任务：只有已持久化为 `paused` 或 `failed` 的 run 可直接被 resume API 认领；遗留在 `created`、`running`、`pause_requested` 或 `cancel_requested` 的 run 不会自动恢复，需要状态修复或创建新 run。没有外部 worker queue 承担恢复或重试。
 
 ## Trace 和产物
 

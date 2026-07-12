@@ -48,7 +48,7 @@ mcporter config add exa https://mcp.exa.ai/mcp
 | 单轮并发研究单元 | 3 |
 | 每个 Researcher 工具调用 | 6 |
 | 搜索查询总数 | 12（配置字段；当前 V1 未将其递增为全局硬限制） |
-| 最终入选来源 | 8（实际受 API `max_sources` 限制） |
+| 最终入选来源 | `ResearchBudget.max_selected_sources` 类默认值为 8；每个 run 会用自身的 `max_sources` 覆盖它。公开 API 默认 5，接受范围为 1-8。 |
 
 Supervisor 收到 `ResearchComplete`、没有工具调用或达到轮数上限时结束研究阶段。Researcher 达到工具调用上限、没有工具调用、所有已执行工具失败或被取消时压缩/结束。单轮派发数量和最终入选来源也受预算约束。`max_search_queries` 已保存在 `ResearchBudget` 中，但当前 V1 不会递增其全局计数，因此它不是独立的终止条件。达到已执行的预算限制不会把已有研究结果丢弃；后续证据、报告和评估阶段仍可执行。
 
@@ -72,7 +72,7 @@ Supervisor 收到 `ResearchComplete`、没有工具调用或达到轮数上限�
 
 | API | 成功响应 | 语义 |
 |---|---:|---|
-| `POST /api/runs` | 创建 run | 非 `demo` run 在服务进程的后台线程执行。 |
+| `POST /api/runs` | `200` | 创建 run。非 `demo` run 在服务进程的后台线程执行。 |
 | `POST /api/runs/{run_id}/pause` | `202` | `created`、`running` 或 `resume_requested` 的 run 变为 `pause_requested`；运行到下一个图节点边界后中断并变为 `paused`。 |
 | `POST /api/runs/{run_id}/resume` | `202` | 仅 `paused` 或 `failed` run 可声明恢复所有权，状态变为 `resume_requested`，随后由后台线程从 checkpoint 恢复。`completed` 和 `cancelled` 返回 `409`。 |
 | `POST /api/runs/{run_id}/cancel` | `202` | 可取消的 run 变为 `cancel_requested`；暂停中的 run 会启动恢复线程，以便图进入取消终点。 |
@@ -83,7 +83,7 @@ Supervisor 收到 `ResearchComplete`、没有工具调用或达到轮数上限�
 
 暂停和取消在图节点边界生效，不会强制中止正在进行的 HTTP 或 subprocess 调用。run 状态和控制文件由同一进程内的路径锁协调；`control.json` 使用临时文件加替换写入，避免半写入文件。
 
-恢复是人工触发的：服务进程重启后，已有 `paused` 或 `failed` run 可以调用 resume API 恢复。V1 不包含 Redis、Celery、外部 worker queue 或服务启动后的自动恢复。
+恢复是人工触发的：服务进程重启后，只有已持久化为 `paused` 或 `failed` 的 run 可以直接调用 resume API 恢复。若 run 停留在 `created`、`running`、`pause_requested` 或 `cancel_requested`，V1 不会自动恢复；需要先修复状态，或创建新的 run。V1 不包含 Redis、Celery、外部 worker queue 或服务启动后的自动恢复。
 
 ## Trace 与 Timeline
 
@@ -93,10 +93,13 @@ Trace 记录公开的执行事件、输入摘要和结果计数，不保存模�
 
 ## 启动与测试
 
-使用指定 Python 解释器安装依赖并启动：
+在仓库根目录安装依赖并启动：
 
 ```powershell
-D:\Conda\python.exe -m uvicorn evidencegraph_dr.main:app --app-dir src --host 127.0.0.1 --port 8892
+git clone https://github.com/ChengGuoChengGou/evidencegraph-deepresearch.git
+cd evidencegraph-deepresearch
+python -m pip install -e .
+python -m uvicorn evidencegraph_dr.main:app --app-dir src --host 127.0.0.1 --port 8892
 ```
 
 打开 `http://127.0.0.1:8892/dashboard` 可查看 run、报告、证据卡、Claim Graph、评估和 Timeline。
@@ -104,7 +107,8 @@ D:\Conda\python.exe -m uvicorn evidencegraph_dr.main:app --app-dir src --host 12
 运行测试：
 
 ```powershell
-D:\Conda\python.exe -m pytest -q
+python -m pip install pytest
+python -m pytest -q
 ```
 
 ## 代码复用说明

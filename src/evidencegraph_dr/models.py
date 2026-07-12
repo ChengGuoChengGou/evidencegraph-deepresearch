@@ -23,7 +23,7 @@ class ResearchRun(BaseModel):
     created_at: str
     updated_at: str
     retriever: str = "demo"
-    max_sources: int = 3
+    max_sources: int = 5
     output_paths: dict[str, str] = Field(default_factory=dict)
 
 
