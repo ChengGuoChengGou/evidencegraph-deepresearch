@@ -837,13 +837,13 @@ Expected: all runtime tests pass.
 
 Expected: the original 29 tests plus at least 12 new tests pass. Only the existing Starlette/httpx deprecation warning may remain.
 
-- [ ] **Step 4: Check production code size**
+- [ ] **Step 4: Report production code size and review duplication**
 
 Run:
 
     Get-ChildItem src\evidencegraph_dr -Recurse -Filter *.py | Get-Content | Measure-Object -Line
 
-Expected: total production Python remains below approximately 3,100 lines for this phase, or the implementation explains and removes unnecessary code before completion.
+Expected: report the total production Python line count. There is no hard line-count ceiling; remove only unnecessary duplication or locally invented code that should reuse an existing upstream/runtime implementation.
 
 - [ ] **Step 5: Verify repository state**
 

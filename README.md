@@ -1,161 +1,112 @@
 # EvidenceGraph DeepResearch
 
-EvidenceGraph DeepResearch 是一个面向复杂问题研究的多源深度研究系统。用户输入研究问题后，系统会自动完成问题拆解、资料检索、来源筛选、证据抽取、结论组织、报告生成和质量测评，并通过 Web Dashboard 展示完整研究过程和结果。
+EvidenceGraph DeepResearch 是一个面向复杂问题的可追溯深度研究服务。它将检索、网页正文读取、证据整理、报告生成和评估组织为可检查的 LangGraph 运行时；每次运行都保留状态、产物和执行轨迹。
 
-系统的核心目标不是只生成一段回答，而是让研究过程可追踪、结论可回溯、来源可评估、结果可复盘。
-
-## 核心流程
+## 运行时
 
 ```text
-研究问题输入
--> 研究计划生成
--> 多 query 资料检索
--> 来源去重与质量筛选
--> 网页内容压缩
--> 证据卡片抽取
--> 证据链图构建
--> 研究报告生成
--> 自动测评
--> 执行轨迹记录
+FastAPI / EvidenceGraphPipeline
+  -> LangGraph 主图
+      -> initialize_run -> write_research_brief
+      -> research_supervisor 子图
+          -> Supervisor 规划与复核
+          -> Send 并行派发 Researcher 研究单元
+          -> Researcher 搜索、阅读、压缩
+      -> prepare_evidence -> build_claim_graph
+      -> generate_report -> evaluate -> finalize_run
 ```
 
-## 功能模块
+- **主 LangGraph**：负责研究简报、研究编排、证据、Claim Graph、报告、评估和产物落盘等阶段顺序。
+- **Supervisor**：通过 `ConductResearch` 和 `ResearchComplete` 工具决定研究主题、派发单元并判断研究是否结束；同一 run 使用一个 Supervisor span。
+- **Researcher**：一个子图只处理一个研究单元，在预算内调用搜索和网页读取工具，最后压缩为研究摘要。
+- **并行研究单元**：Supervisor 通过 LangGraph `Send` 将可执行单元派发到 Researcher 子图。每轮派发数量受并发预算限制，来源和研究单元结果由 reducer 合并。
+- **同步外观与异步子图**：`EvidenceGraphPipeline` 以同步主图调用对外提供运行接口；主图在边界处桥接 Supervisor 的异步 `ainvoke`，而 Supervisor 和 Researcher 内部保持异步工具调用。
 
-- **研究任务编排**：将一次复杂研究任务拆分为规划、检索、压缩、证据抽取、报告生成和测评等阶段。
-- **多源检索**：根据研究问题生成多个检索 query，获取候选资料，并对结果进行合并与去重。
-- **来源身份与去重**：按规范化 URL 生成稳定来源 ID，合并多 Query 命中的同一网页，并保留发现该来源的 Query 和检索轮次。
-- **网页正文读取**：入选来源优先通过 Jina Reader 获取正文，失败时降级为直接 HTML 提取，最终保留搜索摘要。
-- **来源质量门控**：对资料来源进行质量评分，优先保留官方报告、权威媒体、学术或数据类来源，降低营销页、转载页和低质量内容的影响。
-- **证据卡片**：从资料中抽取结构化证据，记录结论、引用片段、来源地址和置信度。
-- **证据链图**：将研究结论和支撑证据连接起来，形成可追踪的 Claim-Evidence 关系。
-- **报告生成**：生成标准研究报告和章节化长报告，包含核心结论、证据表、风险分歧、行动建议和资料来源。
-- **自动测评**：从引用准确性、证据覆盖率、来源质量、结论完整度、缺失点和弱结论等维度评估报告质量。
-- **Trace 时间线**：记录任务每个阶段的执行事件、耗时、输入输出和中间产物。
-- **Web Dashboard**：支持创建研究任务、查看历史任务，并展示报告、来源、证据卡片、证据链图、测评结果和执行时间线。
-- **Benchmark Runner**：支持使用 JSONL 数据集批量运行研究任务，汇总完成率、平均来源质量和平均测评分。
+## 检索与正文读取
 
-## 项目结构
+生产检索路径仅保留 Agent-Reach 风格的 Exa MCP 检索：`mcporter` 调用 Exa 的 `web_search_exa`。入选 URL 先由 Jina Reader 读取正文；读取失败时降级为直接 HTML 提取，最后保留检索摘要。系统不包含向量数据库或 embedding 检索。
 
-```text
-src/evidencegraph_dr/
-  api.py                 FastAPI 接口和 Web Dashboard
-  main.py                Uvicorn 启动入口
-  models.py              Run、TraceEvent、EvidenceCard 数据模型
-  pipeline.py            深度研究主执行链路
-  retriever.py           检索入口
-  agent_reach_retriever.py
-                          真实检索适配
-  source_quality.py      来源质量评分、去重和 Top-K 筛选
-  trace_timeline.py      Trace 时间线聚合
-  benchmark.py           批量测评 runner
-  storage.py             运行状态、JSON artifact、Trace 读写
-  eval.py                自动测评模块
-  workflow.py            研究工作流描述
-
-tests/
-  test_api.py
-  test_agent_reach_retriever.py
-  test_pipeline.py
-  test_source_selection.py
-  test_trace_timeline.py
-  test_benchmark.py
-  test_workflow.py
-
-eval_data/
-  mini_deepresearch_zh.jsonl
-```
-
-## 运行产物
-
-每次研究任务都会沉淀一组可复盘产物：
-
-```text
-run_state.json
-trace.jsonl
-workflow.json
-research_brief.json
-sources.json
-compressed_context.json
-evidence_cards.json
-claim_graph.json
-eval.json
-report.md
-storm_report.md
-```
-
-## Dashboard
-
-Dashboard 支持：
-
-- 创建研究任务
-- 后台执行长任务
-- 查看历史任务
-- 查看标准研究报告
-- 查看章节化长报告
-- 查看来源列表
-- 查看证据卡片
-- 查看 Claim Graph
-- 查看 Eval 测评结果
-- 查看 Trace 原始记录
-- 查看阶段耗时时间线
-
-启动后访问：
-
-```text
-http://127.0.0.1:8892/dashboard
-```
-
-## 运行方式
-
-需要设置这些环境变量：
-
-- `OPENAI_API_KEY`
-- `OPENAI_BASE_URL`
-- `OPENAI_MODEL`
-
-配置真实检索服务：
+真实运行需要配置 OpenAI-compatible 模型环境变量和 Exa MCP：
 
 ```powershell
+$env:OPENAI_API_KEY = "..."
+$env:OPENAI_BASE_URL = "https://..."
+$env:OPENAI_MODEL = "..."
+
 mcporter config add exa https://mcp.exa.ai/mcp
-mcporter list exa --schema
 ```
 
-启动服务：
+`demo` retriever 仅用于离线测试，不是生产检索后端。
+
+## 预算与终止
+
+每个运行都携带 `ResearchBudget`。默认上限为：
+
+| 限制 | 默认值 |
+|---|---:|
+| Supervisor 轮数 | 3 |
+| 单轮并发研究单元 | 3 |
+| 每个 Researcher 工具调用 | 6 |
+| 搜索查询总数 | 12（配置字段；当前 V1 未将其递增为全局硬限制） |
+| 最终入选来源 | 8（实际受 API `max_sources` 限制） |
+
+Supervisor 收到 `ResearchComplete`、没有工具调用或达到轮数上限时结束研究阶段。Researcher 达到工具调用上限、没有工具调用、所有已执行工具失败或被取消时压缩/结束。单轮派发数量和最终入选来源也受预算约束。`max_search_queries` 已保存在 `ResearchBudget` 中，但当前 V1 不会递增其全局计数，因此它不是独立的终止条件。达到已执行的预算限制不会把已有研究结果丢弃；后续证据、报告和评估阶段仍可执行。
+
+## 运行文件与产物
+
+每个 run 都在 `runs/<run_id>/` 下独立保存文件。主图使用该 run 独有的 `checkpoint.sqlite` 和 `thread_id`；不会共享其他 run 的 checkpoint。
+
+| 文件 | 用途 |
+|---|---|
+| `run_state.json` | run 元数据和当前状态 |
+| `control.json` | `pause_requested`、`cancel_requested` 控制标志 |
+| `checkpoint.sqlite` | 主 LangGraph 的 SQLite checkpoint |
+| `research_units.json` | Supervisor 派发的研究单元及其结果 |
+| `trace.jsonl` | 原始 Trace 事件 |
+| `workflow.json`、`research_brief.json`、`sources.json`、`compressed_context.json` | 工作流、计划、来源和压缩上下文 |
+| `evidence_cards.json`、`claim_graph.json` | 证据卡和 Claim Graph |
+| `report.md`、`storm_report.md` | 标准报告和章节化报告 |
+| `eval.json` | 评估结果 |
+
+## 控制 API 与状态
+
+| API | 成功响应 | 语义 |
+|---|---:|---|
+| `POST /api/runs` | 创建 run | 非 `demo` run 在服务进程的后台线程执行。 |
+| `POST /api/runs/{run_id}/pause` | `202` | `created`、`running` 或 `resume_requested` 的 run 变为 `pause_requested`；运行到下一个图节点边界后中断并变为 `paused`。 |
+| `POST /api/runs/{run_id}/resume` | `202` | 仅 `paused` 或 `failed` run 可声明恢复所有权，状态变为 `resume_requested`，随后由后台线程从 checkpoint 恢复。`completed` 和 `cancelled` 返回 `409`。 |
+| `POST /api/runs/{run_id}/cancel` | `202` | 可取消的 run 变为 `cancel_requested`；暂停中的 run 会启动恢复线程，以便图进入取消终点。 |
+| `GET /api/runs/{run_id}` | `200` | 读取 run 状态。 |
+| `GET /api/runs/{run_id}/trace` | `200` | 返回原始 Trace 事件。 |
+| `GET /api/runs/{run_id}/timeline` | `200` | 返回按 phase 聚合的 Timeline。 |
+| `GET /api/runs/{run_id}/artifacts/{artifact}` | `200` | 返回已落盘的 JSON 或文本产物。 |
+
+暂停和取消在图节点边界生效，不会强制中止正在进行的 HTTP 或 subprocess 调用。run 状态和控制文件由同一进程内的路径锁协调；`control.json` 使用临时文件加替换写入，避免半写入文件。
+
+恢复是人工触发的：服务进程重启后，已有 `paused` 或 `failed` run 可以调用 resume API 恢复。V1 不包含 Redis、Celery、外部 worker queue 或服务启动后的自动恢复。
+
+## Trace 与 Timeline
+
+`trace.jsonl` 记录 run、Supervisor、Researcher 和工具事件。事件包含 `agent_id`、`span_id`、`parent_span_id`、状态、耗时和结构化 payload。Supervisor 使用 run 级 span；Researcher span 归属于该 Supervisor，工具 span 再归属于对应 Researcher。Timeline API 以这些事件按 phase 汇总耗时和事件数量。
+
+Trace 记录公开的执行事件、输入摘要和结果计数，不保存模型的隐藏推理过程。
+
+## 启动与测试
+
+使用指定 Python 解释器安装依赖并启动：
 
 ```powershell
-cd D:\application\evidencegraph-open-deep-research
-uv run uvicorn evidencegraph_dr.main:app --app-dir src --host 127.0.0.1 --port 8892
+D:\Conda\python.exe -m uvicorn evidencegraph_dr.main:app --app-dir src --host 127.0.0.1 --port 8892
 ```
 
-## 测试
+打开 `http://127.0.0.1:8892/dashboard` 可查看 run、报告、证据卡、Claim Graph、评估和 Timeline。
+
+运行测试：
 
 ```powershell
-uv run pytest -q
+D:\Conda\python.exe -m pytest -q
 ```
 
-当前测试覆盖 API、Pipeline、Retriever 解析、来源筛选、Trace 时间线、Benchmark 和工作流描述等核心模块。
+## 代码复用说明
 
-## 当前效果
-
-真实运行样例中，系统可以完成：
-
-- 生成研究计划
-- 完成多源检索和来源筛选
-- 抽取 7 张证据卡片
-- 构建 Claim Graph
-- 生成约 9.8k 字符标准研究报告
-- 生成约 18.5k 字符章节化长报告
-- 记录 9 个 Trace 阶段
-- 输出 Eval 测评结果
-
-样例指标：
-
-```text
-LLM 调用次数：5
-证据卡片数量：7
-Trace 阶段数：9
-引用准确率 proxy：1.0
-平均来源质量：0.905
-时间线总耗时：约 191s
-自动化测试：17 条
-```
+上游文件、函数和复用级别见 [docs/code_reuse_map.md](docs/code_reuse_map.md)。该表明确区分保存在 `vendor_src/` 的快照、适配后的本地实现，以及仅用于参考的模式。
