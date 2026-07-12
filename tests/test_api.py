@@ -186,6 +186,23 @@ def test_terminal_pause_and_cancel_leave_control_unchanged(tmp_path):
     assert RunControlStore(cancelled.output_paths["control"]).read().cancel_requested is False
 
 
+def test_failed_pause_and_cancel_do_not_create_unowned_requests(tmp_path):
+    store = RunStore(tmp_path)
+    pause_run = create_run(runs_dir=tmp_path, query="failed pause", retriever="demo", max_sources=1)
+    pause_run = store.save(pause_run.model_copy(update={"status": "failed"}))
+    cancel_run = create_run(runs_dir=tmp_path, query="failed cancel", retriever="demo", max_sources=1)
+    cancel_run = store.save(cancel_run.model_copy(update={"status": "failed"}))
+    client = TestClient(create_app(runs_dir=tmp_path))
+
+    paused = client.post(f"/api/runs/{pause_run.run_id}/pause")
+    cancelled = client.post(f"/api/runs/{cancel_run.run_id}/cancel")
+
+    assert paused.status_code == cancelled.status_code == 202
+    assert paused.json()["status"] == cancelled.json()["status"] == "failed"
+    assert RunControlStore(pause_run.output_paths["control"]).read().pause_requested is False
+    assert RunControlStore(cancel_run.output_paths["control"]).read().cancel_requested is False
+
+
 def test_api_cancel_paused_run_requests_cancel_and_wakes_checkpoint_once(tmp_path, monkeypatch):
     calls = []
 

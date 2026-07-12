@@ -1,11 +1,13 @@
 import asyncio
 import json
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from evidencegraph_dr.models import TraceEvent
+import evidencegraph_dr.storage as storage_module
 from evidencegraph_dr.runtime.model import ModelSettings, build_chat_model
 from evidencegraph_dr.runtime.tools import RuntimeTools
 from evidencegraph_dr.storage import TraceWriter, read_trace
@@ -156,3 +158,36 @@ def test_trace_writer_keeps_parallel_events_as_complete_json_lines(tmp_path):
     assert len(lines) == 100
     assert all(json.loads(line)["event_type"] == "tool_started" for line in lines)
     assert len(read_trace(path)) == 100
+
+
+def test_read_trace_waits_for_in_progress_writer_line(tmp_path):
+    path = tmp_path / "trace.jsonl"
+    TraceWriter(path).append(
+        TraceEvent(
+            run_id="run-1",
+            phase="tool",
+            event_type="tool_started",
+            message="first",
+        )
+    )
+    lock = storage_module._trace_lock(path)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        lock.acquire()
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write('{"run_id":"run-2"')
+                handle.flush()
+                reader = executor.submit(read_trace, path)
+                time.sleep(0.05)
+                assert reader.done() is False
+                handle.write(
+                    ',"phase":"tool","event_type":"tool_completed",'
+                    '"message":"second"}\n'
+                )
+        finally:
+            lock.release()
+
+        events = reader.result(timeout=2)
+
+    assert [event["run_id"] for event in events] == ["run-1", "run-2"]

@@ -82,7 +82,7 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
             updated, _, _ = store.claim_control(
                 run_id,
                 "pause_requested",
-                from_statuses={"created", "running", "failed", "resume_requested"},
+                from_statuses={"created", "running", "resume_requested"},
                 request="pause",
             )
         return updated.model_dump()
@@ -118,7 +118,6 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
                     "pause_requested",
                     "paused",
                     "resume_requested",
-                    "failed",
                 },
                 request="cancel",
             )

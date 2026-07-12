@@ -150,10 +150,11 @@ def read_json(path: str | Path) -> Any:
 
 def read_trace(path: str | Path) -> list[dict[str, Any]]:
     trace_path = Path(path)
-    if not trace_path.exists():
-        return []
-    return [
-        json.loads(line)
-        for line in trace_path.read_text(encoding="utf-8").splitlines()
-        if line
-    ]
+    with _trace_lock(trace_path):
+        if not trace_path.exists():
+            return []
+        return [
+            json.loads(line)
+            for line in trace_path.read_text(encoding="utf-8").splitlines()
+            if line
+        ]
