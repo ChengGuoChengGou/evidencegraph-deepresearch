@@ -30,9 +30,10 @@ class RunControlStore:
         self._lock = _path_lock(self.path)
 
     def read(self) -> RunControl:
-        if not self.path.exists():
-            return RunControl()
-        return RunControl.model_validate_json(self.path.read_text(encoding="utf-8"))
+        with self._lock:
+            if not self.path.exists():
+                return RunControl()
+            return RunControl.model_validate_json(self.path.read_text(encoding="utf-8"))
 
     def request_pause(self) -> RunControl:
         return self._update(

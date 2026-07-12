@@ -1,8 +1,10 @@
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from evidencegraph_dr.pipeline import EvidenceGraphPipeline
-from evidencegraph_dr.runtime.control import RunControlStore
+from evidencegraph_dr.runtime import control as control_module
+from evidencegraph_dr.runtime.control import RunControl, RunControlStore
 
 
 def test_run_control_store_persists_pause_and_cancel_requests(tmp_path):
@@ -23,62 +25,102 @@ def test_run_control_store_never_publishes_partial_json(tmp_path, monkeypatch):
     path = tmp_path / "control.json"
     store = RunControlStore(path)
     store.clear_pause()
-    original_write_text = Path.write_text
-    partial_write_started = threading.Event()
-    allow_write_to_finish = threading.Event()
+    original_replace = control_module.os.replace
+    replace_started = threading.Event()
+    allow_replace = threading.Event()
 
-    def split_target_write(self, data, *args, **kwargs):
-        if self != path:
-            return original_write_text(self, data, *args, **kwargs)
-        midpoint = len(data) // 2
-        with self.open("w", encoding=kwargs.get("encoding", "utf-8")) as stream:
-            stream.write(data[:midpoint])
-            stream.flush()
-            partial_write_started.set()
-            allow_write_to_finish.wait(timeout=2)
-            stream.write(data[midpoint:])
-        return len(data)
+    def controlled_replace(source, destination):
+        replace_started.set()
+        allow_replace.wait()
+        return original_replace(source, destination)
 
-    monkeypatch.setattr(Path, "write_text", split_target_write)
-    writer = threading.Thread(target=store.request_pause)
-    writer.start()
-
-    if partial_write_started.wait(timeout=0.2):
+    monkeypatch.setattr(control_module.os, "replace", controlled_replace)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        writer = executor.submit(store.request_pause)
+        assert replace_started.wait(timeout=2)
         try:
-            store.read()
+            old_control = RunControl.model_validate_json(path.read_text(encoding="utf-8"))
+            assert old_control == RunControl()
         finally:
-            allow_write_to_finish.set()
-    writer.join(timeout=2)
+            allow_replace.set()
+        assert writer.result(timeout=2).pause_requested is True
 
-    assert not writer.is_alive()
-    assert store.read().pause_requested is True
+    new_control = RunControl.model_validate_json(path.read_text(encoding="utf-8"))
+    assert new_control == RunControl(pause_requested=True)
+
+
+def test_run_control_store_read_holds_lock_for_exists_and_read_text(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "control.json"
+    store = RunControlStore(path)
+    store.clear_pause()
+    original_exists = Path.exists
+    original_read_text = Path.read_text
+    actual_lock = store._lock
+    lock_held = False
+
+    class LockProbe:
+        def __enter__(self):
+            nonlocal lock_held
+            actual_lock.acquire()
+            lock_held = True
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            nonlocal lock_held
+            lock_held = False
+            actual_lock.release()
+
+    def checked_exists(candidate):
+        if candidate == path:
+            assert lock_held
+        return original_exists(candidate)
+
+    def checked_read_text(candidate, *args, **kwargs):
+        if candidate == path:
+            assert lock_held
+        return original_read_text(candidate, *args, **kwargs)
+
+    monkeypatch.setattr(store, "_lock", LockProbe())
+    monkeypatch.setattr(Path, "exists", checked_exists)
+    monkeypatch.setattr(Path, "read_text", checked_read_text)
+
+    assert store.read() == RunControl()
 
 
 def test_concurrent_pause_and_cancel_preserve_both_flags(tmp_path, monkeypatch):
     path = tmp_path / "control.json"
-    RunControlStore(path).clear_pause()
-    original_read = RunControlStore.read
-    simultaneous_reads = threading.Barrier(2)
+    store1 = RunControlStore(path)
+    store2 = RunControlStore(path)
+    store1.clear_pause()
+    assert store1._lock is store2._lock
 
-    def synchronized_read(self):
-        if self.path.resolve() == path.resolve():
-            try:
-                simultaneous_reads.wait(timeout=0.2)
-            except threading.BrokenBarrierError:
-                pass
-        return original_read(self)
+    original_read = store1.read
+    first_read_finished = threading.Event()
+    allow_first_update = threading.Event()
+    cancel_started = threading.Event()
 
-    monkeypatch.setattr(RunControlStore, "read", synchronized_read)
-    pause_thread = threading.Thread(target=RunControlStore(path).request_pause)
-    cancel_thread = threading.Thread(target=RunControlStore(path).request_cancel)
-    pause_thread.start()
-    cancel_thread.start()
-    pause_thread.join(timeout=2)
-    cancel_thread.join(timeout=2)
+    def blocked_read():
+        control = original_read()
+        first_read_finished.set()
+        allow_first_update.wait()
+        return control
 
-    assert not pause_thread.is_alive()
-    assert not cancel_thread.is_alive()
-    control = original_read(RunControlStore(path))
+    def request_cancel():
+        cancel_started.set()
+        return store2.request_cancel()
+
+    monkeypatch.setattr(store1, "read", blocked_read)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        pause = executor.submit(store1.request_pause)
+        assert first_read_finished.wait(timeout=2)
+        cancel = executor.submit(request_cancel)
+        assert cancel_started.wait(timeout=2)
+        allow_first_update.set()
+        assert pause.result(timeout=2).pause_requested is True
+        assert cancel.result(timeout=2).cancel_requested is True
+
+    control = store1.read()
     assert control.pause_requested is True
     assert control.cancel_requested is True
 
