@@ -56,6 +56,52 @@ def test_build_timeline_aggregates_agents_and_started_tool_calls():
     assert timeline["total_duration_seconds"] == 6.0
 
 
+def test_timeline_keeps_untimed_events_and_uses_min_max_valid_timestamps():
+    events = [
+        {
+            "phase": "runtime",
+            "event_type": "agent_started",
+            "agent_id": "supervisor",
+            "span_id": "supervisor-1",
+            "message": "late",
+            "timestamp": "2026-07-12T00:00:10+00:00",
+        },
+        {
+            "phase": "runtime",
+            "event_type": "tool_started",
+            "agent_id": "researcher-1",
+            "span_id": "tool-1",
+            "message": "missing timestamp",
+        },
+        {
+            "phase": "runtime",
+            "event_type": "tool_completed",
+            "agent_id": "researcher-1",
+            "span_id": "tool-1",
+            "message": "invalid timestamp",
+            "timestamp": "not-a-timestamp",
+        },
+        {
+            "phase": "runtime",
+            "event_type": "agent_completed",
+            "agent_id": "supervisor",
+            "span_id": "supervisor-1",
+            "message": "early",
+            "timestamp": "2026-07-12T00:00:00+00:00",
+        },
+    ]
+
+    timeline = build_timeline(events)
+
+    assert timeline["total_duration_seconds"] == 10.0
+    assert timeline["agent_count"] == 2
+    assert timeline["tool_call_count"] == 1
+    assert timeline["phases"][0]["event_count"] == 4
+    assert timeline["phases"][0]["events"] == events
+    assert timeline["phases"][0]["started_at"] == "2026-07-12T00:00:00+00:00"
+    assert timeline["phases"][0]["ended_at"] == "2026-07-12T00:00:10+00:00"
+
+
 def _runtime_event(second, event_type, agent_id, span_id, parent_span_id=None):
     return {
         "phase": "runtime",

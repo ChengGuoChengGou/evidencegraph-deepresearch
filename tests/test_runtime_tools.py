@@ -136,10 +136,11 @@ def test_trace_event_new_runtime_fields_are_optional_for_legacy_json():
 
 
 def test_trace_writer_keeps_parallel_events_as_complete_json_lines(tmp_path):
-    writer = TraceWriter(tmp_path / "trace.jsonl")
+    path = tmp_path / "trace.jsonl"
+    writers = [TraceWriter(path) for _ in range(8)]
 
     def append(index):
-        writer.append(
+        writers[index % len(writers)].append(
             TraceEvent(
                 run_id="run-1",
                 phase="tool",
@@ -151,7 +152,7 @@ def test_trace_writer_keeps_parallel_events_as_complete_json_lines(tmp_path):
     with ThreadPoolExecutor(max_workers=8) as executor:
         list(executor.map(append, range(100)))
 
-    lines = (tmp_path / "trace.jsonl").read_text(encoding="utf-8").splitlines()
+    lines = path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 100
     assert all(json.loads(line)["event_type"] == "tool_started" for line in lines)
-    assert len(read_trace(tmp_path / "trace.jsonl")) == 100
+    assert len(read_trace(path)) == 100

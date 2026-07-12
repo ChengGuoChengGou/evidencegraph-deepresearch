@@ -503,6 +503,68 @@ def test_explicit_complete_only_openai_llm_ignores_host_runtime_credentials(tmp_
     assert build_calls == []
 
 
+def test_runtime_factory_falls_back_when_signature_is_unavailable(monkeypatch):
+    calls = []
+
+    class CallableFactory:
+        def __call__(self, value):
+            calls.append(value)
+            return "built"
+
+    factory = CallableFactory()
+
+    original_signature = pipeline_module.inspect.signature
+    monkeypatch.setattr(
+        pipeline_module.inspect,
+        "signature",
+        lambda candidate: (
+            (_ for _ in ()).throw(ValueError("signature unavailable"))
+            if candidate is factory
+            else original_signature(candidate)
+        ),
+    )
+
+    result = pipeline_module._build_runtime_component(
+        factory,
+        "value",
+        trace_event=lambda **event: None,
+    )
+
+    assert result == "built"
+    assert calls == ["value"]
+
+
+def test_runtime_factory_does_not_keyword_inject_positional_only_trace_callback():
+    callback = lambda **event: None
+
+    def factory(value, trace_event=None, /):
+        return value, trace_event
+
+    result = pipeline_module._build_runtime_component(
+        factory,
+        "value",
+        trace_event=callback,
+    )
+
+    assert result == ("value", None)
+
+
+def test_runtime_factory_injects_trace_into_bound_callable_with_kwargs():
+    callback = lambda **event: None
+
+    class Factory:
+        def build(self, value, **kwargs):
+            return value, kwargs
+
+    result = pipeline_module._build_runtime_component(
+        Factory().build,
+        "value",
+        trace_event=callback,
+    )
+
+    assert result == ("value", {"trace_event": callback})
+
+
 def test_pipeline_pauses_and_resumes_from_sqlite_checkpoint(tmp_path):
     pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
     run = pipeline.create_run_record("pause and resume", retriever="demo", max_sources=1)
@@ -519,6 +581,25 @@ def test_pipeline_pauses_and_resumes_from_sqlite_checkpoint(tmp_path):
     assert resumed.status == "completed"
     assert RunControlStore(resumed.output_paths["control"]).read().pause_requested is False
     assert Path(resumed.output_paths["report"]).exists()
+
+
+def test_run_existing_merges_runtime_paths_without_overwriting_newer_disk_status(tmp_path):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    original = pipeline.create_run_record("stale startup", retriever="demo", max_sources=1)
+    current = pipeline.store.update_status(original, "pause_requested")
+    stale_paths = {
+        key: value
+        for key, value in original.output_paths.items()
+        if key not in {"checkpoint", "control", "research_units"}
+    }
+    stale = original.model_copy(update={"status": "created", "output_paths": stale_paths})
+    pipeline._execute_existing = lambda run, *, resume: run
+
+    merged = pipeline.run_existing(stale)
+
+    assert merged.status == current.status == "pause_requested"
+    assert {"checkpoint", "control", "research_units"} <= merged.output_paths.keys()
+    assert pipeline.store.get(original.run_id).status == "pause_requested"
 
 
 def test_pipeline_cancel_command_finishes_without_report(tmp_path):

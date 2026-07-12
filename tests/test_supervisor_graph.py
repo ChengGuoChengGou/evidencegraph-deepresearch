@@ -152,6 +152,65 @@ def test_supervisor_model_failure_emits_failed_trace_and_reraises():
     assert events[-1]["duration_ms"] >= 0
 
 
+def test_supervisor_run_span_stays_open_across_researchers_and_multiple_rounds():
+    events = []
+
+    class EventResearcherGraph(ProbeResearcherGraph):
+        async def ainvoke(self, state):
+            events.append({"event_type": "researcher_invoked"})
+            return await super().ainvoke(state)
+
+    model = ScriptedSupervisorModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[conduct_research_call("Python employment", "research-1")],
+            ),
+            AIMessage(content="", tool_calls=[research_complete_call()]),
+        ]
+    )
+    graph = build_supervisor_graph(
+        model,
+        EventResearcherGraph(),
+        trace_event=lambda **event: events.append(event),
+    )
+
+    asyncio.run(graph.ainvoke(supervisor_state()))
+
+    event_types = [event["event_type"] for event in events]
+    assert event_types == ["agent_started", "researcher_invoked", "agent_completed"]
+    assert events[0]["span_id"] == events[-1]["span_id"] == "supervisor-run-1"
+
+
+def test_research_team_exception_fails_open_supervisor_span_and_reraises():
+    events = []
+
+    class FailingResearcherGraph:
+        async def ainvoke(self, state):
+            raise RuntimeError("research team failure")
+
+    model = ScriptedSupervisorModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[conduct_research_call("Python employment", "research-1")],
+            )
+        ]
+    )
+    graph = build_supervisor_graph(
+        model,
+        FailingResearcherGraph(),
+        trace_event=lambda **event: events.append(event),
+    )
+
+    with pytest.raises(RuntimeError, match="research team failure"):
+        asyncio.run(graph.ainvoke(supervisor_state()))
+
+    assert [event["event_type"] for event in events] == ["agent_started", "agent_failed"]
+    assert events[0]["span_id"] == events[1]["span_id"] == "supervisor-run-1"
+    assert events[1]["payload"]["error"] == "research team failure"
+
+
 def test_supervisor_deduplicates_same_topic_within_one_response():
     researcher_graph = ProbeResearcherGraph()
     model = ScriptedSupervisorModel(

@@ -3,10 +3,10 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from evidencegraph_dr.models import ResearchRun, TraceEvent, utc_now
-from evidencegraph_dr.runtime.control import RunControl
+from evidencegraph_dr.runtime.control import RunControl, RunControlStore
 
 
 class RunStore:
@@ -25,6 +25,23 @@ class RunStore:
             updated = current.model_copy(update={"status": status, "updated_at": utc_now()})
             return self._save_unlocked(updated)
 
+    def ensure_output_paths(
+        self,
+        run_id: str,
+        output_paths: dict[str, str],
+    ) -> ResearchRun:
+        state_path = self.runs_dir / run_id / "run_state.json"
+        with _run_lock(state_path):
+            current = self._get_unlocked(state_path)
+            merged_paths = {**output_paths, **current.output_paths}
+            if merged_paths == current.output_paths:
+                return current
+            return self._save_unlocked(
+                current.model_copy(
+                    update={"output_paths": merged_paths, "updated_at": utc_now()}
+                )
+            )
+
     def transition_status(
         self,
         run_id: str,
@@ -38,6 +55,28 @@ class RunStore:
             previous_status = current.status
             if previous_status not in from_statuses:
                 return current, False, previous_status
+            updated = current.model_copy(update={"status": status, "updated_at": utc_now()})
+            return self._save_unlocked(updated), True, previous_status
+
+    def claim_control(
+        self,
+        run_id: str,
+        status: str,
+        *,
+        from_statuses: set[str],
+        request: Literal["pause", "cancel"],
+    ) -> tuple[ResearchRun, bool, str]:
+        state_path = self.runs_dir / run_id / "run_state.json"
+        with _run_lock(state_path):
+            current = self._get_unlocked(state_path)
+            previous_status = current.status
+            if previous_status not in from_statuses:
+                return current, False, previous_status
+            control_store = RunControlStore(current.output_paths["control"])
+            if request == "pause":
+                control_store.request_pause()
+            else:
+                control_store.request_cancel()
             updated = current.model_copy(update={"status": status, "updated_at": utc_now()})
             return self._save_unlocked(updated), True, previous_status
 

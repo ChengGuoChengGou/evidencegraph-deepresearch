@@ -8,9 +8,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
+from evidencegraph_dr.models import TraceEvent
 from evidencegraph_dr.pipeline import EvidenceGraphPipeline
-from evidencegraph_dr.runtime.control import RunControlStore
-from evidencegraph_dr.storage import RunStore, read_json, read_trace
+from evidencegraph_dr.storage import RunStore, TraceWriter, read_json, read_trace
 from evidencegraph_dr.trace_timeline import build_timeline
 
 
@@ -78,12 +78,12 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
     @app.post("/api/runs/{run_id}/pause", status_code=202)
     def pause_run(run_id: str) -> dict[str, Any]:
         with control_lock:
-            run = _get_run_or_404(store, run_id)
-            RunControlStore(run.output_paths["control"]).request_pause()
-            updated, _, _ = store.transition_status(
+            _get_run_or_404(store, run_id)
+            updated, _, _ = store.claim_control(
                 run_id,
                 "pause_requested",
                 from_statuses={"created", "running", "failed", "resume_requested"},
+                request="pause",
             )
         return updated.model_dump()
 
@@ -94,7 +94,7 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
             run, claimed, previous_status = store.transition_status(
                 run_id,
                 "resume_requested",
-                from_statuses={"created", "paused", "failed"},
+                from_statuses={"paused", "failed"},
             )
             if previous_status in {"completed", "cancelled"}:
                 raise HTTPException(
@@ -108,9 +108,8 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
     @app.post("/api/runs/{run_id}/cancel", status_code=202)
     def cancel_run(run_id: str) -> dict[str, Any]:
         with control_lock:
-            run = _get_run_or_404(store, run_id)
-            RunControlStore(run.output_paths["control"]).request_cancel()
-            updated, claimed, previous_status = store.transition_status(
+            _get_run_or_404(store, run_id)
+            updated, claimed, previous_status = store.claim_control(
                 run_id,
                 "cancel_requested",
                 from_statuses={
@@ -121,6 +120,7 @@ def create_app(runs_dir: Path | None = None) -> FastAPI:
                     "resume_requested",
                     "failed",
                 },
+                request="cancel",
             )
         if claimed and previous_status == "paused":
             _start_resume_thread(resolved_runs_dir, root, updated)
@@ -170,12 +170,34 @@ def _resume_in_background(
     run_id: str,
     require_llm: bool,
 ) -> None:
-    pipeline = EvidenceGraphPipeline(
-        runs_dir=runs_dir,
-        project_root=project_root,
-        require_llm=require_llm,
-    )
-    pipeline.resume_existing(run_id)
+    try:
+        pipeline = EvidenceGraphPipeline(
+            runs_dir=runs_dir,
+            project_root=project_root,
+            require_llm=require_llm,
+        )
+        pipeline.resume_existing(run_id)
+    except Exception as exc:
+        store = RunStore(runs_dir)
+        try:
+            run, claimed, _ = store.transition_status(
+                run_id,
+                "failed",
+                from_statuses={"resume_requested", "running"},
+            )
+        except FileNotFoundError:
+            return
+        if claimed:
+            TraceWriter(run.output_paths["trace"]).append(
+                TraceEvent(
+                    run_id=run_id,
+                    phase="run",
+                    event_type="run_failed",
+                    message=str(exc),
+                    status="failed",
+                    payload={"error": str(exc), "operation": "resume"},
+                )
+            )
 
 
 def _start_resume_thread(runs_dir: Path, project_root: Path, run) -> None:

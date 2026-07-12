@@ -69,14 +69,14 @@ class EvidenceGraphPipeline:
 
     def run_existing(self, run: ResearchRun) -> ResearchRun:
         """Run the existing public pipeline API through the main LangGraph."""
-        run = self._with_runtime_paths(run)
-        self.store.save(run)
+        candidate = self._with_runtime_paths(run)
+        run = self.store.ensure_output_paths(run.run_id, candidate.output_paths)
         return self._execute_existing(run, resume=False)
 
     def resume_existing(self, run_id: str) -> ResearchRun:
-        run = self._with_runtime_paths(self.store.get(run_id))
+        candidate = self._with_runtime_paths(self.store.get(run_id))
+        run = self.store.ensure_output_paths(run_id, candidate.output_paths)
         RunControlStore(run.output_paths["control"]).clear_pause()
-        self.store.save(run)
         return self._execute_existing(run, resume=True)
 
     def _execute_existing(self, run: ResearchRun, *, resume: bool) -> ResearchRun:
@@ -838,11 +838,13 @@ def _build_runtime_component(
     *args: Any,
     trace_event: Callable[..., None],
 ) -> Any:
-    parameters = inspect.signature(factory).parameters.values()
-    supports_trace = any(
-        parameter.name == "trace_event" or parameter.kind == inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters
-    )
-    if supports_trace:
-        return factory(*args, trace_event=trace_event)
-    return factory(*args)
+    try:
+        signature = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return factory(*args)
+
+    try:
+        signature.bind(*args, trace_event=trace_event)
+    except TypeError:
+        return factory(*args)
+    return factory(*args, trace_event=trace_event)

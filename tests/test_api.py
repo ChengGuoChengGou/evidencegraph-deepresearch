@@ -8,7 +8,7 @@ import evidencegraph_dr.api as api_module
 from evidencegraph_dr.api import create_app
 from evidencegraph_dr.models import create_run
 from evidencegraph_dr.runtime.control import RunControlStore
-from evidencegraph_dr.storage import RunStore
+from evidencegraph_dr.storage import RunStore, read_trace
 
 
 def test_api_creates_run_and_serves_artifacts(tmp_path, monkeypatch):
@@ -147,6 +147,45 @@ def test_api_resume_rejects_completed_and_cancelled_runs(tmp_path):
     assert statuses == [409, 409]
 
 
+def test_api_resume_does_not_claim_created_run_or_start_worker(tmp_path, monkeypatch):
+    calls = []
+
+    class FakeThread:
+        def __init__(self, **kwargs):
+            calls.append(kwargs)
+
+        def start(self):
+            raise AssertionError("created runs must not start a resume worker")
+
+    run = RunStore(tmp_path).save(
+        create_run(runs_dir=tmp_path, query="created", retriever="demo", max_sources=1)
+    )
+    monkeypatch.setattr(api_module, "Thread", FakeThread)
+    client = TestClient(create_app(runs_dir=tmp_path))
+
+    response = client.post(f"/api/runs/{run.run_id}/resume")
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "created"
+    assert calls == []
+
+
+def test_terminal_pause_and_cancel_leave_control_unchanged(tmp_path):
+    store = RunStore(tmp_path)
+    completed = create_run(runs_dir=tmp_path, query="completed", retriever="demo", max_sources=1)
+    completed = store.save(completed.model_copy(update={"status": "completed"}))
+    cancelled = create_run(runs_dir=tmp_path, query="cancelled", retriever="demo", max_sources=1)
+    cancelled = store.save(cancelled.model_copy(update={"status": "cancelled"}))
+    client = TestClient(create_app(runs_dir=tmp_path))
+
+    pause_response = client.post(f"/api/runs/{completed.run_id}/pause")
+    cancel_response = client.post(f"/api/runs/{cancelled.run_id}/cancel")
+
+    assert pause_response.status_code == cancel_response.status_code == 202
+    assert RunControlStore(completed.output_paths["control"]).read().pause_requested is False
+    assert RunControlStore(cancelled.output_paths["control"]).read().cancel_requested is False
+
+
 def test_api_cancel_paused_run_requests_cancel_and_wakes_checkpoint_once(tmp_path, monkeypatch):
     calls = []
 
@@ -225,3 +264,45 @@ def test_concurrent_resume_requests_across_app_instances_start_one_worker(tmp_pa
 
     assert [response.status_code for response in responses] == [202, 202]
     assert calls == [run.run_id]
+
+
+def test_background_resume_constructor_failure_marks_active_run_failed_and_traces(tmp_path, monkeypatch):
+    store = RunStore(tmp_path)
+    run = create_run(runs_dir=tmp_path, query="resume failure", retriever="demo", max_sources=1)
+    run = store.save(run.model_copy(update={"status": "resume_requested"}))
+
+    class FailingPipeline:
+        def __init__(self, **kwargs):
+            raise RuntimeError("pipeline construction failed")
+
+    monkeypatch.setattr(api_module, "EvidenceGraphPipeline", FailingPipeline)
+
+    api_module._resume_in_background(tmp_path, tmp_path, run.run_id, False)
+
+    assert store.get(run.run_id).status == "failed"
+    failed = read_trace(run.output_paths["trace"])[-1]
+    assert failed["event_type"] == "run_failed"
+    assert failed["status"] == "failed"
+    assert failed["payload"]["error"] == "pipeline construction failed"
+
+
+def test_background_resume_failure_does_not_overwrite_completed_run(tmp_path, monkeypatch):
+    store = RunStore(tmp_path)
+    run = create_run(runs_dir=tmp_path, query="completed race", retriever="demo", max_sources=1)
+    run = store.save(run.model_copy(update={"status": "resume_requested"}))
+
+    class CompletingThenFailingPipeline:
+        def __init__(self, **kwargs):
+            self.store = RunStore(kwargs["runs_dir"])
+
+        def resume_existing(self, run_id):
+            current = self.store.get(run_id)
+            self.store.update_status(current, "completed")
+            raise RuntimeError("late resume failure")
+
+    monkeypatch.setattr(api_module, "EvidenceGraphPipeline", CompletingThenFailingPipeline)
+
+    api_module._resume_in_background(tmp_path, tmp_path, run.run_id, False)
+
+    assert store.get(run.run_id).status == "completed"
+    assert read_trace(run.output_paths["trace"]) == []

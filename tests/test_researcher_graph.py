@@ -1,7 +1,9 @@
 import asyncio
 
+import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
+import evidencegraph_dr.runtime.researcher as researcher_module
 from evidencegraph_dr.runtime.config import ResearchBudget
 from evidencegraph_dr.runtime.researcher import build_researcher_graph
 from evidencegraph_dr.runtime.state import ResearchUnit
@@ -160,6 +162,56 @@ def test_researcher_traces_failed_tool_with_error_summary():
     assert failed["status"] == "failed"
     assert failed["payload"]["error"] == "offline failure"
     assert failed["duration_ms"] >= 0
+
+
+def test_researcher_model_exception_emits_same_span_agent_failed_and_reraises():
+    events = []
+    graph = build_researcher_graph(
+        ScriptedModel([RuntimeError("researcher model failure")]),
+        RuntimeTools(retrieve=lambda query, retriever, max_sources: [], page_reader=lambda url: None),
+        trace_event=lambda **event: events.append(event),
+    )
+
+    with pytest.raises(RuntimeError, match="researcher model failure"):
+        asyncio.run(graph.ainvoke(researcher_state()))
+
+    assert [event["event_type"] for event in events] == ["agent_started", "agent_failed"]
+    assert events[0]["span_id"] == events[1]["span_id"]
+    assert events[1]["payload"]["error"] == "researcher model failure"
+
+
+def test_researcher_tool_node_exception_emits_agent_failed_and_reraises(monkeypatch):
+    events = []
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[{
+                    "name": "search_web",
+                    "args": {"query": "failure", "max_results": 1},
+                    "id": "search-crash",
+                    "type": "tool_call",
+                }],
+            )
+        ]
+    )
+
+    async def crash_tool(*args, **kwargs):
+        raise RuntimeError("researcher tool node failure")
+
+    monkeypatch.setattr(researcher_module, "execute_tool_safely", crash_tool)
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(retrieve=lambda query, retriever, max_sources: [], page_reader=lambda url: None),
+        trace_event=lambda **event: events.append(event),
+    )
+
+    with pytest.raises(RuntimeError, match="researcher tool node failure"):
+        asyncio.run(graph.ainvoke(researcher_state()))
+
+    assert events[-1]["event_type"] == "agent_failed"
+    assert events[0]["span_id"] == events[-1]["span_id"]
+    assert events[-1]["payload"]["error"] == "researcher tool node failure"
 
 
 def test_researcher_compresses_when_model_returns_no_tool_calls():
@@ -364,7 +416,8 @@ def test_compression_retries_up_to_three_attempts_then_succeeds():
     assert len(model.invocations) == 4
 
 
-def test_compression_exhaustion_returns_serializable_terminal_fallback():
+def test_compression_exhaustion_returns_failed_degraded_result_with_trace():
+    events = []
     model = ScriptedModel(
         [
             AIMessage(content="Uncompressed evidence."),
@@ -376,6 +429,7 @@ def test_compression_exhaustion_returns_serializable_terminal_fallback():
     graph = build_researcher_graph(
         model,
         RuntimeTools(retrieve=lambda query, retriever, max_sources: [], page_reader=lambda url: None),
+        trace_event=lambda **event: events.append(event),
     )
 
     result = asyncio.run(graph.ainvoke(researcher_state()))
@@ -384,7 +438,11 @@ def test_compression_exhaustion_returns_serializable_terminal_fallback():
         "Error synthesizing research report: maximum compression attempts exceeded"
     )
     assert result["raw_notes"] == ["Uncompressed evidence."]
-    assert result["unit"].status == "completed"
+    assert result["unit"].status == "failed"
+    assert result["unit"].error == "Research compression failed after 3 attempts"
+    assert events[-1]["event_type"] == "agent_failed"
+    assert events[-1]["payload"]["degraded"] is True
+    assert events[-1]["payload"]["error"] == result["unit"].error
     assert len(model.invocations) == 4
 
 

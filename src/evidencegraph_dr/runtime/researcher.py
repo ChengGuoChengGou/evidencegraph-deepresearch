@@ -38,23 +38,71 @@ def build_researcher_graph(
 ):
     research_model = model.bind_tools([search_web, read_page, ResearchComplete])
     agent_started_at: dict[str, float] = {}
+    terminal_spans: set[str] = set()
+
+    def ensure_agent_started(state: ResearcherState) -> None:
+        agent_id, span_id, parent_span_id = _researcher_trace_ids(state)
+        if span_id in agent_started_at or span_id in terminal_spans:
+            return
+        agent_started_at[span_id] = perf_counter()
+        trace_event(
+            phase="researcher",
+            event_type="agent_started",
+            message=f"Researcher started for {state['unit'].topic}",
+            agent_id=agent_id,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
+            status="running",
+            payload={"research_unit_id": state["unit"].unit_id},
+        )
+
+    def finish_agent(
+        state: ResearcherState,
+        *,
+        failed: bool,
+        result_count: int = 0,
+        error: str | None = None,
+        degraded: bool = False,
+    ) -> None:
+        agent_id, span_id, parent_span_id = _researcher_trace_ids(state)
+        if span_id in terminal_spans:
+            return
+        terminal_spans.add(span_id)
+        started_at = agent_started_at.pop(span_id, None)
+        payload: dict[str, Any] = {
+            "research_unit_id": state["unit"].unit_id,
+            "result_count": result_count,
+        }
+        if error is not None:
+            payload["error"] = error
+        if degraded:
+            payload["degraded"] = True
+        trace_event(
+            phase="researcher",
+            event_type="agent_failed" if failed else "agent_completed",
+            message=f"Researcher {'failed' if failed else 'completed'} for {state['unit'].topic}",
+            agent_id=agent_id,
+            span_id=span_id,
+            parent_span_id=parent_span_id,
+            status="failed" if failed else "completed",
+            duration_ms=_duration_ms(started_at or perf_counter()),
+            payload=payload,
+        )
+
+    def traced_node(node: Callable[[ResearcherState], Awaitable[Any]]):
+        async def run(state: ResearcherState):
+            ensure_agent_started(state)
+            try:
+                return await node(state)
+            except Exception as exc:
+                finish_agent(state, failed=True, error=str(exc))
+                raise
+
+        return run
 
     async def researcher(
         state: ResearcherState,
     ) -> Command[Literal["researcher_tools", "compress_research"]]:
-        agent_id, span_id, parent_span_id = _researcher_trace_ids(state)
-        if span_id not in agent_started_at:
-            agent_started_at[span_id] = perf_counter()
-            trace_event(
-                phase="researcher",
-                event_type="agent_started",
-                message=f"Researcher started for {state['unit'].topic}",
-                agent_id=agent_id,
-                span_id=span_id,
-                parent_span_id=parent_span_id,
-                status="running",
-                payload={"research_unit_id": state["unit"].unit_id},
-            )
         if await _cancel_requested(cancel_requested, state.get("run_id", "")):
             return Command(goto="compress_research")
         if state["budget"].researcher_exhausted(state.get("tool_call_iterations", 0)):
@@ -164,36 +212,41 @@ def build_researcher_graph(
         compressed_research = (
             "Error synthesizing research report: maximum compression attempts exceeded"
         )
+        compression_error: str | None = None
+        compression_succeeded = False
         for _ in range(3):
             try:
                 response = await model.ainvoke(compression_messages)
                 compressed_research = str(response.content)
+                compression_succeeded = True
                 break
-            except Exception:
+            except Exception as exc:
+                compression_error = str(exc)
                 continue
 
         sources = state.get("sources", [])
-        failed = not sources and _all_executed_tools_failed(researcher_messages)
+        tool_failure = not sources and _all_executed_tools_failed(researcher_messages)
+        compression_exhausted = not compression_succeeded
+        failed = tool_failure or compression_exhausted
+        error = None
+        if compression_exhausted:
+            error = "Research compression failed after 3 attempts"
+        elif tool_failure:
+            error = "All research tool calls failed"
         unit = state["unit"].model_copy(
             update={
                 "status": "failed" if failed else "completed",
                 "summary": compressed_research,
                 "source_ids": [source["source_id"] for source in sources],
-                "error": "All research tool calls failed" if failed else None,
+                "error": error,
             }
         )
-        agent_id, span_id, parent_span_id = _researcher_trace_ids(state)
-        started_at = agent_started_at.pop(span_id, perf_counter())
-        trace_event(
-            phase="researcher",
-            event_type="agent_failed" if failed else "agent_completed",
-            message=f"Researcher {'failed' if failed else 'completed'} for {unit.topic}",
-            agent_id=agent_id,
-            span_id=span_id,
-            parent_span_id=parent_span_id,
-            status=unit.status,
-            duration_ms=_duration_ms(started_at),
-            payload={"research_unit_id": unit.unit_id, "result_count": len(sources)},
+        finish_agent(
+            state,
+            failed=failed,
+            result_count=len(sources),
+            error=error or compression_error,
+            degraded=compression_exhausted,
         )
         return {
             "unit": unit,
@@ -203,9 +256,9 @@ def build_researcher_graph(
         }
 
     builder = StateGraph(ResearcherState)
-    builder.add_node("researcher", researcher)
-    builder.add_node("researcher_tools", researcher_tools)
-    builder.add_node("compress_research", compress_research)
+    builder.add_node("researcher", traced_node(researcher))
+    builder.add_node("researcher_tools", traced_node(researcher_tools))
+    builder.add_node("compress_research", traced_node(compress_research))
     builder.add_edge(START, "researcher")
     builder.add_edge("compress_research", END)
     return builder.compile(checkpointer=False)
