@@ -99,12 +99,29 @@ class EvidenceGraphPipeline:
         try:
             workflow_holder: dict[str, dict[str, Any]] = {}
             dependencies = self._runtime_dependencies(run, trace, workflow_holder)
-            state, checkpoint = self._invoke_graph(
-                run, dependencies, workflow_holder, trace, resume=resume
-            )
-            if checkpoint.interrupts:
-                run = self.store.update_status(run, "paused")
-                self._event(trace, run, "run", "run_paused", "pause_requested")
+            graph_resume = resume
+            while True:
+                state, checkpoint = self._invoke_graph(
+                    run,
+                    dependencies,
+                    workflow_holder,
+                    trace,
+                    resume=graph_resume,
+                )
+                if not checkpoint.interrupts:
+                    break
+
+                run, paused_claimed, current_status = self.store.transition_status(
+                    run.run_id,
+                    "paused",
+                    from_statuses={"running", "pause_requested", "resume_requested"},
+                )
+                if paused_claimed:
+                    self._event(trace, run, "run", "run_paused", "pause_requested")
+                    return run
+                if current_status == "cancel_requested":
+                    graph_resume = True
+                    continue
                 return run
 
             run = self.store.update_status(run, state["status"])

@@ -606,15 +606,11 @@ def test_direct_resume_atomically_claims_and_clears_old_pause(tmp_path):
     assert observed == [("resume_requested", False)]
 
 
-@pytest.mark.parametrize("requested_status", ["pause_requested", "cancel_requested"])
-def test_owned_worker_does_not_overwrite_new_control_status_with_running(
-    tmp_path,
-    requested_status,
-):
+def test_owned_worker_does_not_overwrite_new_pause_status_with_running(tmp_path):
     pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
     run = pipeline.create_run_record("owned worker", retriever="demo", max_sources=1)
     run = pipeline.store.update_status(run, "resume_requested")
-    run = pipeline.store.update_status(run, requested_status)
+    run = pipeline.store.update_status(run, "pause_requested")
     observed = []
     pipeline._runtime_dependencies = lambda *args: None
 
@@ -626,8 +622,82 @@ def test_owned_worker_does_not_overwrite_new_control_status_with_running(
 
     result = pipeline._execute_existing(run, resume=True)
 
-    assert observed == [requested_status]
+    assert observed == ["pause_requested"]
     assert result.status == "paused"
+
+
+def test_owned_worker_consumes_cancel_after_interrupt_without_overwriting_status(tmp_path):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("owned cancel worker", retriever="demo", max_sources=1)
+    run = pipeline.store.update_status(run, "resume_requested")
+    run = pipeline.store.update_status(run, "cancel_requested")
+    observed = []
+    invocations = 0
+    pipeline._runtime_dependencies = lambda *args: None
+
+    def fake_invoke_graph(current, *args, **kwargs):
+        nonlocal invocations
+        invocations += 1
+        observed.append(pipeline.store.get(current.run_id).status)
+        if invocations == 1:
+            return {"status": "running"}, SimpleNamespace(interrupts=[object()])
+        return {"status": "cancelled"}, SimpleNamespace(interrupts=[])
+
+    pipeline._invoke_graph = fake_invoke_graph
+
+    result = pipeline._execute_existing(run, resume=True)
+
+    assert observed == ["cancel_requested", "cancel_requested"]
+    assert result.status == "cancelled"
+
+
+def test_cancel_wins_after_interrupt_before_paused_commit_and_current_worker_finishes(
+    tmp_path,
+    monkeypatch,
+):
+    pipeline = EvidenceGraphPipeline(runs_dir=tmp_path, disable_llm=True)
+    run = pipeline.create_run_record("pause cancel race", retriever="demo", max_sources=1)
+    control_store = RunControlStore(run.output_paths["control"])
+    control_store.request_pause()
+    original_update_status = pipeline.store.update_status
+    original_transition_status = pipeline.store.transition_status
+    injected = False
+
+    def inject_cancel_once():
+        nonlocal injected
+        if injected:
+            return
+        injected = True
+        control_store.request_cancel()
+        original_transition_status(
+            run.run_id,
+            "cancel_requested",
+            from_statuses={"running", "pause_requested", "resume_requested"},
+        )
+
+    def racing_update_status(current, status):
+        if status == "paused":
+            inject_cancel_once()
+        return original_update_status(current, status)
+
+    def racing_transition_status(run_id, status, *, from_statuses):
+        if status == "paused":
+            inject_cancel_once()
+        return original_transition_status(
+            run_id,
+            status,
+            from_statuses=from_statuses,
+        )
+
+    monkeypatch.setattr(pipeline.store, "update_status", racing_update_status)
+    monkeypatch.setattr(pipeline.store, "transition_status", racing_transition_status)
+
+    result = pipeline.run_existing(run)
+
+    assert injected is True
+    assert result.status == "cancelled"
+    assert pipeline.store.get(run.run_id).status == "cancelled"
+    assert control_store.read().cancel_requested is True
 
 
 def test_run_existing_merges_runtime_paths_without_overwriting_newer_disk_status(tmp_path):
