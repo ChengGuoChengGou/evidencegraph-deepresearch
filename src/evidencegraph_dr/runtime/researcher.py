@@ -173,7 +173,7 @@ def build_researcher_graph(
     builder.add_node("compress_research", compress_research)
     builder.add_edge(START, "researcher")
     builder.add_edge("compress_research", END)
-    return builder.compile()
+    return builder.compile(checkpointer=False)
 
 
 async def execute_tool_safely(

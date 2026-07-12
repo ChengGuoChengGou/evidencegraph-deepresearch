@@ -160,7 +160,7 @@ def build_supervisor_graph(model: Any, researcher_graph: Any):
     builder.add_node("research_team", research_team)
     builder.add_edge(START, "supervisor")
     builder.add_edge("research_team", "supervisor")
-    return builder.compile()
+    return builder.compile(checkpointer=False)
 
 
 def _supervisor_messages(state: ResearchGraphState) -> list[Any]:

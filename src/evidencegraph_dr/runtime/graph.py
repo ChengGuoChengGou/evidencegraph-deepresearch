@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -79,17 +78,7 @@ def build_research_graph(
 
     def run_supervisor(state: ResearchGraphState) -> dict[str, Any]:
         if hasattr(research_supervisor, "ainvoke"):
-            ainvoke = research_supervisor.ainvoke
-            if "config" in inspect.signature(ainvoke).parameters:
-                # The async subgraph must not inherit the main graph's synchronous saver.
-                result = asyncio.run(
-                    ainvoke(
-                        state,
-                        config={"configurable": {"__pregel_checkpointer": None}},
-                    )
-                )
-            else:
-                result = asyncio.run(ainvoke(state))
+            result = asyncio.run(research_supervisor.ainvoke(state))
         elif hasattr(research_supervisor, "invoke"):
             result = research_supervisor.invoke(state)
         else:

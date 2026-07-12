@@ -1,12 +1,17 @@
 import asyncio
 
+from langchain_core.messages import AIMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 
-from evidencegraph_dr.runtime.checkpoint import graph_config
+from evidencegraph_dr.runtime.checkpoint import checkpoint_context, graph_config
+from evidencegraph_dr.runtime.config import ResearchBudget
 from evidencegraph_dr.runtime.control import RunControl
 from evidencegraph_dr.runtime.graph import RuntimeDependencies, build_research_graph
+from evidencegraph_dr.runtime.researcher import build_researcher_graph
 from evidencegraph_dr.runtime.state import ResearchUnit
+from evidencegraph_dr.runtime.supervisor import build_supervisor_graph
+from evidencegraph_dr.runtime.tools import RuntimeTools
 
 
 def fake_dependencies(calls):
@@ -143,3 +148,80 @@ def test_main_graph_pause_interrupt_resumes_same_node():
 
     assert result["status"] == "completed"
     assert calls == ["brief", "evidence", "claim_graph", "report", "eval", "finalize"]
+
+
+def test_compiled_nested_graphs_do_not_inherit_parent_sqlite_checkpoint(tmp_path):
+    class OfflineModel:
+        def __init__(self, tool_names=()):
+            self.tool_names = tuple(tool_names)
+            self.supervisor_calls = 0
+
+        def bind_tools(self, tools):
+            return OfflineModel(tool.__name__ for tool in tools)
+
+        async def ainvoke(self, messages):
+            if "ConductResearch" in self.tool_names:
+                self.supervisor_calls += 1
+                if self.supervisor_calls == 1:
+                    return AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "ConductResearch",
+                                "args": {"research_topic": "Offline checkpoint isolation"},
+                                "id": "research-1",
+                                "type": "tool_call",
+                            }
+                        ],
+                    )
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "ResearchComplete",
+                            "args": {},
+                            "id": "complete-1",
+                            "type": "tool_call",
+                        }
+                    ],
+                )
+            if messages[-1].content.startswith("Clean up and compress"):
+                return AIMessage(content="Offline deterministic summary.")
+            return AIMessage(content="Enough offline evidence.")
+
+    researcher = build_researcher_graph(
+        OfflineModel(),
+        RuntimeTools(
+            retrieve=lambda query, retriever, max_sources: [],
+            page_reader=lambda url: None,
+        ),
+    )
+    supervisor = build_supervisor_graph(OfflineModel(), researcher)
+    assert researcher.checkpointer is False
+    assert supervisor.checkpointer is False
+
+    dependencies = fake_dependencies([])
+    dependencies = RuntimeDependencies(
+        **{**dependencies.__dict__, "supervisor_graph": supervisor}
+    )
+
+    with checkpoint_context(tmp_path / "checkpoint.sqlite") as saver:
+        graph = build_research_graph(dependencies, supervisor, checkpointer=saver)
+        result = graph.invoke(
+            {
+                "run_id": "run-sqlite",
+                "query": "Prove checkpoint isolation offline.",
+                "status": "created",
+                "budget": ResearchBudget(),
+            },
+            graph_config("run-sqlite"),
+        )
+        checkpoint_namespaces = {
+            item.config["configurable"].get("checkpoint_ns", "")
+            for item in saver.list(graph_config("run-sqlite"))
+        }
+
+    assert result["status"] == "completed"
+    assert len(result["research_units"]) == 1
+    assert result["research_units"][0].status == "completed"
+    assert checkpoint_namespaces == {""}
