@@ -124,7 +124,9 @@ def test_researcher_traces_agent_and_real_tool_with_stable_parented_spans():
     assert researcher_events[0]["parent_span_id"] == "supervisor-run-1"
     assert researcher_events[0]["span_id"] == researcher_events[1]["span_id"]
     assert [event["event_type"] for event in tool_events] == ["tool_started", "tool_completed"]
-    assert tool_events[0]["span_id"] == tool_events[1]["span_id"] == "tool-search-1"
+    assert tool_events[0]["span_id"] == tool_events[1]["span_id"] == (
+        "tool-run-1-unit-1-search-1"
+    )
     assert tool_events[0]["parent_span_id"] == researcher_events[0]["span_id"]
     assert tool_events[1]["payload"]["result_count"] == 1
     assert tool_events[1]["duration_ms"] >= 0
@@ -228,7 +230,7 @@ def test_researcher_compresses_when_model_returns_no_tool_calls():
 
     result = asyncio.run(graph.ainvoke(researcher_state()))
 
-    assert result["tool_call_iterations"] == 1
+    assert result["tool_call_iterations"] == 0
     assert result["compressed_research"] == "Compressed without tools."
 
 
@@ -264,6 +266,251 @@ def test_researcher_compresses_at_tool_call_budget():
     assert result["tool_call_iterations"] == 1
     assert result["compressed_research"] == "Budget-limited summary."
     assert len(model.invocations) == 2
+
+
+def test_researcher_executes_only_one_of_two_searches_when_budget_is_one():
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_web",
+                        "args": {"query": "first", "max_results": 1},
+                        "id": "search-1",
+                        "type": "tool_call",
+                    },
+                    {
+                        "name": "search_web",
+                        "args": {"query": "second", "max_results": 1},
+                        "id": "search-2",
+                        "type": "tool_call",
+                    },
+                ],
+            ),
+            AIMessage(content="Budget-limited summary."),
+        ]
+    )
+    searches = []
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(
+            retrieve=lambda query, retriever, max_sources: searches.append(query) or [],
+            page_reader=lambda url: None,
+        ),
+    )
+
+    result = asyncio.run(graph.ainvoke(researcher_state(max_tool_calls=1)))
+
+    tool_messages = [
+        message
+        for message in result["researcher_messages"]
+        if isinstance(message, ToolMessage)
+    ]
+    assert searches == ["first"]
+    assert result["tool_call_iterations"] == 1
+    assert [message.tool_call_id for message in tool_messages] == ["search-1", "search-2"]
+    assert "budget" in str(tool_messages[1].content).lower()
+
+
+def test_final_budget_round_emits_one_tool_message_for_every_mixed_call():
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_web",
+                        "args": {"query": "last search", "max_results": 1},
+                        "id": "search-last",
+                        "type": "tool_call",
+                    },
+                    {
+                        "name": "read_page",
+                        "args": {"url": "https://example.com/allowed"},
+                        "id": "read-skipped",
+                        "type": "tool_call",
+                    },
+                    {
+                        "name": "ResearchComplete",
+                        "args": {},
+                        "id": "complete-last",
+                        "type": "tool_call",
+                    },
+                ],
+            ),
+            AIMessage(content="Final mixed summary."),
+        ]
+    )
+    searches = []
+    reads = []
+    state = researcher_state(max_tool_calls=2, tool_call_iterations=1)
+    state["sources"] = [
+        {
+            "title": "Allowed",
+            "url": "https://example.com/allowed",
+            "canonical_url": "https://example.com/allowed",
+            "source_id": "src-allowed",
+            "research_unit_ids": ["unit-1"],
+        }
+    ]
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(
+            retrieve=lambda query, retriever, max_sources: searches.append(query) or [],
+            page_reader=lambda url: reads.append(url)
+            or {"content": "read", "extraction_method": "test", "fetched_at": "now"},
+            url_validator=lambda url: None,
+        ),
+    )
+
+    result = asyncio.run(graph.ainvoke(state))
+
+    tool_messages = [
+        message
+        for message in result["researcher_messages"]
+        if isinstance(message, ToolMessage)
+    ]
+    assert searches == ["last search"]
+    assert reads == []
+    assert result["tool_call_iterations"] == 2
+    assert [message.tool_call_id for message in tool_messages] == [
+        "search-last",
+        "read-skipped",
+        "complete-last",
+    ]
+    assert "budget" in str(tool_messages[1].content).lower()
+    assert str(tool_messages[2].content) == "Research complete."
+
+
+def test_read_page_rejects_url_not_already_present_in_unit_sources():
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "read_page",
+                        "args": {"url": "https://example.com/arbitrary"},
+                        "id": "read-1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(content="No arbitrary read."),
+        ]
+    )
+    reads = []
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(
+            retrieve=lambda query, retriever, max_sources: [],
+            page_reader=lambda url: reads.append(url),
+            url_validator=lambda url: None,
+        ),
+    )
+
+    result = asyncio.run(graph.ainvoke(researcher_state(max_tool_calls=1)))
+
+    read_message = next(
+        message
+        for message in result["researcher_messages"]
+        if isinstance(message, ToolMessage) and message.tool_call_id == "read-1"
+    )
+    assert reads == []
+    assert result["tool_call_iterations"] == 1
+    assert "search results" in str(read_message.content).lower()
+
+
+def test_same_message_search_result_cannot_authorize_read_page():
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "search_web",
+                        "args": {"query": "find allowed", "max_results": 1},
+                        "id": "search-1",
+                        "type": "tool_call",
+                    },
+                    {
+                        "name": "read_page",
+                        "args": {"url": "https://example.com/new"},
+                        "id": "read-1",
+                        "type": "tool_call",
+                    },
+                ],
+            ),
+            AIMessage(content="Same-turn read rejected."),
+        ]
+    )
+    reads = []
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(
+            retrieve=lambda query, retriever, max_sources: [
+                {"title": "New", "url": "https://example.com/new", "snippet": query}
+            ],
+            page_reader=lambda url: reads.append(url),
+            url_validator=lambda url: None,
+        ),
+    )
+
+    result = asyncio.run(graph.ainvoke(researcher_state(max_tool_calls=2)))
+
+    read_message = next(
+        message
+        for message in result["researcher_messages"]
+        if isinstance(message, ToolMessage) and message.tool_call_id == "read-1"
+    )
+    assert reads == []
+    assert result["tool_call_iterations"] == 2
+    assert "search results" in str(read_message.content).lower()
+
+
+def test_read_page_accepts_existing_source_canonical_url():
+    model = ScriptedModel(
+        [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "read_page",
+                        "args": {"url": "https://example.com/article"},
+                        "id": "read-1",
+                        "type": "tool_call",
+                    }
+                ],
+            ),
+            AIMessage(content="Read allowed source."),
+        ]
+    )
+    reads = []
+    state = researcher_state(max_tool_calls=1)
+    state["sources"] = [
+        {
+            "title": "Article",
+            "url": "https://example.com/article?utm_source=test",
+            "canonical_url": "https://example.com/article",
+            "source_id": "src-article",
+            "research_unit_ids": ["unit-1"],
+        }
+    ]
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(
+            retrieve=lambda query, retriever, max_sources: [],
+            page_reader=lambda url: reads.append(url)
+            or {"content": "allowed", "extraction_method": "test", "fetched_at": "now"},
+            url_validator=lambda url: None,
+        ),
+    )
+
+    result = asyncio.run(graph.ainvoke(state))
+
+    assert reads == ["https://example.com/article"]
+    assert result["tool_call_iterations"] == 1
 
 
 def test_failed_search_returns_tool_error_then_marks_source_less_unit_failed():
@@ -312,19 +559,50 @@ def test_failed_search_returns_tool_error_then_marks_source_less_unit_failed():
     assert result["unit"].error == "All research tool calls failed"
 
 
-def test_cancellation_enters_compression_without_another_research_turn():
-    model = ScriptedModel([AIMessage(content="Cancelled research summary.")])
+def test_cancellation_stops_without_compression_llm():
+    model = ScriptedModel([])
+    events = []
     tools = RuntimeTools(
         retrieve=lambda query, retriever, max_sources: [],
         page_reader=lambda url: None,
     )
-    graph = build_researcher_graph(model, tools, cancel_requested=lambda run_id: True)
+    graph = build_researcher_graph(
+        model,
+        tools,
+        cancel_requested=lambda run_id: True,
+        trace_event=lambda **event: events.append(event),
+    )
 
     result = asyncio.run(graph.ainvoke(researcher_state()))
 
     assert result["tool_call_iterations"] == 0
-    assert result["compressed_research"] == "Cancelled research summary."
+    assert result["compressed_research"] == ""
+    assert result["unit"].status == "failed"
+    assert result["unit"].error == "Research cancelled"
+    assert events[-1]["event_type"] == "agent_failed"
+    assert events[-1]["status"] == "failed"
+    assert events[-1]["payload"]["error"] == "Research cancelled"
+    assert len(model.invocations) == 0
+
+
+def test_cancellation_after_research_turn_skips_compression_llm():
+    model = ScriptedModel([AIMessage(content="Uncompressed evidence.")])
+    cancellation_checks = iter([False, False, True])
+    graph = build_researcher_graph(
+        model,
+        RuntimeTools(
+            retrieve=lambda query, retriever, max_sources: [],
+            page_reader=lambda url: None,
+        ),
+        cancel_requested=lambda run_id: next(cancellation_checks),
+    )
+
+    result = asyncio.run(graph.ainvoke(researcher_state()))
+
     assert len(model.invocations) == 1
+    assert result["compressed_research"] == ""
+    assert result["raw_notes"] == ["Uncompressed evidence."]
+    assert result["unit"].status == "failed"
 
 
 def test_cancellation_before_tool_execution_preserves_tool_call_protocol():
@@ -347,7 +625,6 @@ def test_cancellation_before_tool_execution_preserves_tool_call_protocol():
                     },
                 ],
             ),
-            AIMessage(content="Cancelled after planning tools."),
         ]
     )
     tool_calls = []
@@ -372,7 +649,8 @@ def test_cancellation_before_tool_execution_preserves_tool_call_protocol():
     assert tool_calls == []
     assert [message.tool_call_id for message in cancellation_messages] == ["search-1", "read-1"]
     assert all("cancel" in str(message.content).lower() for message in cancellation_messages)
-    assert result["compressed_research"] == "Cancelled after planning tools."
+    assert result["compressed_research"] == ""
+    assert len(model.invocations) == 1
 
 
 def test_researcher_at_budget_compresses_before_another_model_or_tool_round():

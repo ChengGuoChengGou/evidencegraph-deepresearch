@@ -5,9 +5,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urljoin
 
 import httpx
 from bs4 import BeautifulSoup
+
+from evidencegraph_dr.runtime.url_safety import validate_public_http_url
 
 
 @dataclass(frozen=True)
@@ -23,9 +26,14 @@ def read_page(
     timeout: float = 12.0,
     max_chars: int = 20000,
     http_get: Callable[..., Any] = httpx.get,
+    url_validator: Callable[[str], Any] = validate_public_http_url,
 ) -> PageReadResult:
     fetched_at = datetime.now(UTC).isoformat()
     if not url.strip():
+        return PageReadResult("", "unavailable", fetched_at)
+    try:
+        url_validator(url)
+    except ValueError:
         return PageReadResult("", "unavailable", fetched_at)
 
     try:
@@ -48,6 +56,7 @@ def read_page(
         max_chars=max_chars,
         http_get=http_get,
         fetched_at=fetched_at,
+        url_validator=url_validator,
     )
 
 
@@ -58,6 +67,7 @@ def fetch_page_text(url: str, *, timeout: float = 12.0, max_chars: int = 8000) -
         max_chars=max_chars,
         http_get=httpx.get,
         fetched_at=datetime.now(UTC).isoformat(),
+        url_validator=validate_public_http_url,
     ).content
 
 
@@ -68,17 +78,37 @@ def _read_direct_html(
     max_chars: int,
     http_get: Callable[..., Any],
     fetched_at: str,
+    url_validator: Callable[[str], Any],
 ) -> PageReadResult:
+    current_url = url
+    response = None
+    for _ in range(6):
+        try:
+            url_validator(current_url)
+        except ValueError:
+            return PageReadResult("", "unavailable", fetched_at)
+        try:
+            response = http_get(
+                current_url,
+                timeout=timeout,
+                follow_redirects=False,
+                headers={
+                    "User-Agent": "Mozilla/5.0 EvidenceGraphDeepResearch/0.1",
+                    "Accept": "text/html,application/xhtml+xml",
+                },
+            )
+        except Exception:
+            return PageReadResult("", "unavailable", fetched_at)
+        if response.status_code not in {301, 302, 303, 307, 308}:
+            break
+        location = response.headers.get("location", "").strip()
+        if not location:
+            return PageReadResult("", "unavailable", fetched_at)
+        current_url = urljoin(current_url, location)
+    else:
+        return PageReadResult("", "unavailable", fetched_at)
+
     try:
-        response = http_get(
-            url,
-            timeout=timeout,
-            follow_redirects=True,
-            headers={
-                "User-Agent": "Mozilla/5.0 EvidenceGraphDeepResearch/0.1",
-                "Accept": "text/html,application/xhtml+xml",
-            },
-        )
         response.raise_for_status()
     except Exception:
         return PageReadResult("", "unavailable", fetched_at)

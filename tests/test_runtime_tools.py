@@ -63,6 +63,7 @@ def test_read_tool_returns_serializable_page_result():
     tools = RuntimeTools(
         retrieve=lambda query, retriever, max_sources: [],
         page_reader=lambda url: PageReadResult("evidence", "jina_reader", "2026-07-11T00:00:00+00:00"),
+        url_validator=lambda url: None,
     )
 
     result = asyncio.run(tools.read("https://example.com/a"))
@@ -103,11 +104,36 @@ def test_read_tool_yields_to_the_event_loop_while_reading():
         events.append("blocking_done")
         return PageReadResult("evidence", "jina_reader", "2026-07-11T00:00:00+00:00")
 
-    tools = RuntimeTools(retrieve=lambda query, retriever, max_sources: [], page_reader=blocking_reader)
+    tools = RuntimeTools(
+        retrieve=lambda query, retriever, max_sources: [],
+        page_reader=blocking_reader,
+        url_validator=lambda url: None,
+    )
 
     asyncio.run(_run_with_ticker(tools.read("https://example.com/a"), events, started, release_blocker))
 
     assert events == ["ticker", "blocking_done"]
+
+
+def test_read_tool_yields_while_validating_url():
+    events: list[str] = []
+    started = threading.Event()
+    release_blocker = threading.Event()
+
+    def blocking_validator(url):
+        started.set()
+        release_blocker.wait(timeout=1)
+        events.append("validation_done")
+
+    tools = RuntimeTools(
+        retrieve=lambda query, retriever, max_sources: [],
+        page_reader=lambda url: PageReadResult("evidence", "test", "now"),
+        url_validator=blocking_validator,
+    )
+
+    asyncio.run(_run_with_ticker(tools.read("https://example.com/a"), events, started, release_blocker))
+
+    assert events == ["ticker", "validation_done"]
 
 
 async def _run_with_ticker(operation, events, started, release_blocker):
